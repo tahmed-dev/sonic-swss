@@ -1,5 +1,8 @@
 #include <arpa/inet.h>
+#include <assert.h>
+#include <linux/nexthop.h>
 #include <net/if.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <algorithm>
@@ -7,6 +10,8 @@
 #include "logger.h"
 #include "macaddress.h"
 #include "schema.h"
+#include "warm_restart.h"
+#include "fpm/fpm.h"
 #include "fpmsyncd/macsync.h"
 
 using namespace std;
@@ -24,11 +29,12 @@ using namespace swss;
 #define NDA_NH_ID 13
 #endif
 
-#define MAC_SYNC_MODE_FIELD  "mac_sync_mode"
-#define MAC_SYNC_MODE_FPM    "fpm"
+#define MAC_SYNC_MODE_FIELD "mac_sync_mode"
+#define MAC_SYNC_MODE_FPM   "fpm"
 #define MAC_SYNC_MODE_KERNEL "kernel"
-#define FDB_SYNC_GLOBAL_KEY  "global"
-#define L3_EVPN_MH_SUBTYPE   "L3EvpnMH"
+#define FDB_SYNC_GLOBAL_KEY "global"
+#define FDB_SYNC_GENERATION_FIELD "generation"
+#define L3_EVPN_MH_SUBTYPE  "L3EvpnMH"
 
 /* Same buffer shape zebra uses for AF_BRIDGE FDB messages. */
 struct MacNlRequest
@@ -92,10 +98,15 @@ static bool getAttr(const struct rtattr *rta, T& value)
 
 MacSync::MacSync(RedisPipeline *pipeline, DBConnector *stateDb, DBConnector *cfgDb) :
     m_vxlanFdbTable(pipeline, APP_VXLAN_FDB_TABLE_NAME, true),
+    m_vxlanFdbTableRead(pipeline, APP_VXLAN_FDB_TABLE_NAME, false),
+    m_l2NhgTable(pipeline, APP_L2_NEXTHOP_GROUP_TABLE_NAME, true),
     m_stateFdbTable(stateDb, STATE_FDB_TABLE_NAME),
-    m_stateFdbSyncTable(stateDb, STATE_FDB_SYNC_TABLE_NAME),
+    m_stateFdbTableRead(stateDb, STATE_FDB_TABLE_NAME),
+    m_appPortTable(pipeline->getDBConnector(), APP_PORT_TABLE_NAME),
     m_cfgFdbSyncTableRead(cfgDb, CFG_FDB_SYNC_TABLE_NAME),
     m_cfgEvpnEsTable(cfgDb, "EVPN_ETHERNET_SEGMENT"),
+    m_stateFdbSyncTable(stateDb, STATE_FDB_SYNC_TABLE_NAME),
+    m_appPortTableRead(pipeline, APP_PORT_TABLE_NAME, false),
     m_ifNameToIndex([](const string& name) { return if_nametoindex(name.c_str()); })
 {
     string subtype;
@@ -121,6 +132,11 @@ void MacSync::readCfgFdbSyncMode()
                              m_fpmMode ? MAC_SYNC_MODE_FPM : MAC_SYNC_MODE_KERNEL);
     SWSS_LOG_NOTICE("MacSync: mac_sync_mode is %s%s", m_fpmMode ? "fpm" : "kernel",
                     m_l3EvpnMh ? ", fixed by the L3EvpnMH subtype" : "");
+
+    if (m_fpmMode)
+    {
+        loadRemoteMacs();
+    }
 }
 
 /* The Ethernet Segment table is keyed by the interface the ESI is bound to, so
@@ -132,20 +148,516 @@ bool MacSync::isEthernetSegmentInterface(const string& ifname)
     return m_cfgEvpnEsTable.get(ifname, values);
 }
 
-/*
- * Local MACs go to zebra as STATE_DB changes. The ones already in STATE_DB when
- * fpmsyncd starts reach zebra through the subscriber's initial read, which is
- * processed once the first connection is up. A zebra that reconnects is not
- * sent them again.
- */
 void MacSync::onFpmConnected(FpmInterface& fpm)
 {
     m_fpmInterface = &fpm;
+
+    /* In kernel mode fdbsyncd owns MACs and there is no session to start. */
+    if (!m_fpmMode)
+    {
+        return;
+    }
+
+    /* zebra replays its remote MACs on connect; until the marker arrives we
+     * cannot tell "not replayed yet" from "withdrawn while we were down". */
+    m_remoteMacsSeen.clear();
+    m_remoteReplayPending = true;
+
+    startLocalMacSession();
+}
+
+/*
+ * Replays every local MAC under a generation zebra has not seen, then marks the
+ * end of the replay so zebra can sweep what an earlier session left behind.
+ * Runs on each connect, when zebra has not been given the current local MACs.
+ */
+void MacSync::startLocalMacSession()
+{
+    m_generation = nextGeneration();
+
+    loadLocalMacs();
+    replayLocalMacs();
+    trySendReplayEnd();
 }
 
 void MacSync::onFpmDisconnected()
 {
     m_fpmInterface = nullptr;
+    m_replayEndPending = false;
+}
+
+/*
+ * An FDB nexthop is an EVPN Ethernet Segment destination: either one remote
+ * VTEP, or a group of other FDB nexthops. zebra programs these straight to the
+ * kernel, so until now fdbsyncd read them back out of it; over FPM they arrive
+ * here instead. Returns true once NHA_FDB identifies the message as ours, even
+ * when nothing is published, because the route path must never see it.
+ */
+bool MacSync::onFdbNhgMsg(struct nlmsghdr *h, int len)
+{
+    struct nhmsg *nhm = (struct nhmsg *)NLMSG_DATA(h);
+    struct rtattr *tb[NHA_MAX + 1];
+
+    parseRtAttrs(tb, NHA_MAX, (struct rtattr *)((char *)nhm + NLMSG_ALIGN(sizeof(*nhm))), len);
+
+    if (!tb[NHA_FDB])
+    {
+        return false;
+    }
+
+    /* fdbsyncd still owns this table while the kernel is the transport. */
+    if (!m_fpmMode)
+    {
+        return true;
+    }
+
+    if (!tb[NHA_ID])
+    {
+        SWSS_LOG_ERROR("MacSync: FDB nexthop without an id");
+        return true;
+    }
+
+    uint32_t nhid;
+    if (!getAttr(tb[NHA_ID], nhid))
+    {
+        SWSS_LOG_ERROR("MacSync: dropping FDB nexthop with a truncated NHA_ID");
+        return true;
+    }
+    string key = to_string(nhid);
+
+    if (h->nlmsg_type == RTM_DELNEXTHOP)
+    {
+        m_l2NhgTable.del(key);
+        m_l2Nhgs.erase(nhid);
+        m_pendingL2NhgGroups.erase(nhid);
+
+        /* A group naming this id is no longer what it claimed to be. */
+        for (auto it = m_l2Nhgs.begin(); it != m_l2Nhgs.end(); )
+        {
+            if (it->second.type != L2_NHG_TYPE_GROUP)
+            {
+                ++it;
+                continue;
+            }
+
+            auto& members = it->second.memberIds;
+            auto gone = std::find(members.begin(), members.end(), nhid);
+            if (gone == members.end())
+            {
+                ++it;
+                continue;
+            }
+
+            members.erase(gone);
+            if (members.empty())
+            {
+                m_l2NhgTable.del(to_string(it->first));
+                it = m_l2Nhgs.erase(it);
+                continue;
+            }
+
+            string remaining;
+            for (size_t i = 0; i < members.size(); i++)
+            {
+                remaining += (i ? "," : "") + to_string(members[i]);
+            }
+            m_l2NhgTable.set(to_string(it->first),
+                             vector<FieldValueTuple>{{"nexthop_group", remaining}});
+            ++it;
+        }
+
+        SWSS_LOG_INFO("MacSync: removed FDB nexthop %u", nhid);
+        return true;
+    }
+
+    /* An output interface makes it an ordinary nexthop, not an ES destination. */
+    if (tb[NHA_OIF])
+    {
+        SWSS_LOG_INFO("MacSync: FDB nexthop %u has an OIF, skipping", nhid);
+        return true;
+    }
+
+    if (tb[NHA_GATEWAY])
+    {
+        char vtep[INET6_ADDRSTRLEN] = {0};
+        size_t gwLen = RTA_PAYLOAD(tb[NHA_GATEWAY]);
+
+        if (nhm->nh_family == AF_INET && gwLen == sizeof(struct in_addr))
+        {
+            struct in_addr addr;
+
+            memcpy(&addr, RTA_DATA(tb[NHA_GATEWAY]), sizeof(addr));
+            /* A link-local VTEP is the kernel's own plumbing, not a peer. */
+            if ((ntohl(addr.s_addr) & 0xFFFF0000) == 0xA9FE0000)
+            {
+                return true;
+            }
+            inet_ntop(AF_INET, &addr, vtep, sizeof(vtep));
+        }
+        else if (nhm->nh_family == AF_INET6 && gwLen == sizeof(struct in6_addr))
+        {
+            struct in6_addr addr;
+
+            memcpy(&addr, RTA_DATA(tb[NHA_GATEWAY]), sizeof(addr));
+            if (addr.s6_addr[0] == 0xfe && (addr.s6_addr[1] & 0xc0) == 0x80)
+            {
+                return true;
+            }
+            inet_ntop(AF_INET6, &addr, vtep, sizeof(vtep));
+        }
+        else
+        {
+            SWSS_LOG_INFO("MacSync: FDB nexthop %u has family %d and a %zu byte gateway, skipping",
+                          nhid, nhm->nh_family, gwLen);
+            return true;
+        }
+
+        m_l2NhgTable.set(key, vector<FieldValueTuple>{{"remote_vtep", vtep}});
+
+        L2NhgInfo info;
+        info.type = L2_NHG_TYPE_VTEP;
+        info.vtepIp = vtep;
+        m_l2Nhgs[nhid] = info;
+
+        SWSS_LOG_INFO("MacSync: FDB nexthop %u -> vtep %s", nhid, vtep);
+        publishPendingL2NhgGroups();
+        return true;
+    }
+
+    if (tb[NHA_GROUP])
+    {
+        size_t payload = RTA_PAYLOAD(tb[NHA_GROUP]);
+        if (payload == 0 || payload % sizeof(struct nexthop_grp))
+        {
+            SWSS_LOG_ERROR("MacSync: dropping FDB nexthop group %u with a %zu byte NHA_GROUP",
+                           nhid, payload);
+            return true;
+        }
+
+        size_t count = payload / sizeof(struct nexthop_grp);
+        vector<struct nexthop_grp> grp(count);
+        memcpy(grp.data(), RTA_DATA(tb[NHA_GROUP]), payload);
+
+        vector<uint32_t> members;
+        for (const auto& g : grp)
+        {
+            members.push_back(g.id);
+        }
+
+        /* A group is only meaningful once every member is known, otherwise
+         * fdbOrch would resolve it against a nexthop that does not exist. The
+         * group can arrive first, so it is held until the last member does. */
+        for (uint32_t id : members)
+        {
+            if (!m_l2Nhgs.count(id))
+            {
+                SWSS_LOG_INFO("MacSync: FDB nexthop group %u names unknown member %u, holding it",
+                              nhid, id);
+                m_pendingL2NhgGroups[nhid] = members;
+                return true;
+            }
+        }
+
+        m_pendingL2NhgGroups.erase(nhid);
+        publishL2NhgGroup(nhid, members);
+    }
+
+    return true;
+}
+
+void MacSync::publishL2NhgGroup(uint32_t nhid, const vector<uint32_t>& members)
+{
+    string joined;
+    for (size_t i = 0; i < members.size(); i++)
+    {
+        joined += (i ? "," : "") + to_string(members[i]);
+    }
+
+    m_l2NhgTable.set(to_string(nhid), vector<FieldValueTuple>{{"nexthop_group", joined}});
+
+    L2NhgInfo info;
+    info.type = L2_NHG_TYPE_GROUP;
+    info.memberIds = members;
+    m_l2Nhgs[nhid] = info;
+
+    SWSS_LOG_INFO("MacSync: FDB nexthop group %u -> %s", nhid, joined.c_str());
+}
+
+/* A member just became known, so a held group may now be complete. */
+void MacSync::publishPendingL2NhgGroups()
+{
+    for (auto it = m_pendingL2NhgGroups.begin(); it != m_pendingL2NhgGroups.end(); )
+    {
+        const auto& members = it->second;
+        bool complete = std::all_of(members.begin(), members.end(),
+                                    [this](uint32_t id) { return m_l2Nhgs.count(id) != 0; });
+        if (!complete)
+        {
+            ++it;
+            continue;
+        }
+
+        publishL2NhgGroup(it->first, members);
+        it = m_pendingL2NhgGroups.erase(it);
+    }
+}
+
+/*
+ * Anything we hold that zebra did not replay no longer exists, and zebra will
+ * never mention it again. Without the marker this cannot be distinguished from
+ * a replay still in flight, so an unsolicited marker sweeps nothing.
+ */
+void MacSync::onRemoteReplayEnd()
+{
+    if (!m_fpmMode || !m_remoteReplayPending)
+    {
+        return;
+    }
+
+    unsigned int removed = 0;
+
+    for (auto it = m_remoteMacs.begin(); it != m_remoteMacs.end(); )
+    {
+        if (m_remoteMacsSeen.count(*it))
+        {
+            ++it;
+            continue;
+        }
+
+        m_vxlanFdbTable.del(*it);
+        it = m_remoteMacs.erase(it);
+        ++removed;
+    }
+
+    m_remoteMacsSeen.clear();
+    m_remoteReplayPending = false;
+
+    SWSS_LOG_NOTICE("MacSync: remote replay ended, removed %u stale remote MAC(s), retained %zu",
+                    removed, m_remoteMacs.size());
+}
+
+/*
+ * Rebuild the local MAC set straight from STATE_DB. The subscriber delivers the
+ * existing entries through the select loop, which has not necessarily run by the
+ * time zebra connects; replaying from an unpopulated map would tell zebra that
+ * no MAC is local and have it withdraw every one of them.
+ */
+/*
+ * Zebra keeps the MACs a previous fpmsyncd gave it, so reusing that process's
+ * generation would make them look current and survive the sweep. The counter is
+ * stored before it is sent, so a crash mid-replay cannot hand out the same value
+ * twice.
+ */
+uint32_t MacSync::nextGeneration()
+{
+    std::string value;
+    uint32_t generation = 0;
+
+    if (m_stateFdbSyncTable.hget(FDB_SYNC_GLOBAL_KEY, FDB_SYNC_GENERATION_FIELD, value))
+    {
+        generation = (uint32_t)strtoul(value.c_str(), nullptr, 10);
+    }
+
+    ++generation;
+    /* zebra takes 0 as leaving fpm mode, so it is never a replay generation. */
+    if (generation == 0)
+    {
+        generation = 1;
+    }
+    m_stateFdbSyncTable.hset(FDB_SYNC_GLOBAL_KEY, FDB_SYNC_GENERATION_FIELD,
+                             std::to_string(generation));
+
+    return generation;
+}
+
+/*
+ * zebra replays router MACs on reconnect but never the remote EVPN MACs, so an
+ * entry inherited from fdbsyncd or from a previous fpmsyncd would otherwise
+ * find nothing to erase on withdrawal and stay programmed forever.
+ */
+void MacSync::loadRemoteMacs()
+{
+    std::vector<std::string> keys;
+
+    m_vxlanFdbTableRead.getKeys(keys);
+    m_remoteMacs.clear();
+    m_remoteMacs.insert(keys.begin(), keys.end());
+
+    SWSS_LOG_NOTICE("MacSync: adopted %zu remote MACs already in APPL_DB",
+                    m_remoteMacs.size());
+}
+
+void MacSync::loadLocalMacs()
+{
+    if (!m_fpmMode)
+    {
+        return;
+    }
+
+    std::vector<std::string> keys;
+    m_stateFdbTableRead.getKeys(keys);
+
+    m_localMacs.clear();
+
+    for (const auto& key : keys)
+    {
+        std::vector<FieldValueTuple> values;
+        if (!m_stateFdbTableRead.get(key, values))
+        {
+            continue;
+        }
+
+        string port;
+        bool isStatic = false;
+
+        for (const auto& fv : values)
+        {
+            if (fvField(fv) == "port")
+            {
+                port = fvValue(fv);
+            }
+            else if (fvField(fv) == "type")
+            {
+                isStatic = (fvValue(fv) == "static");
+            }
+        }
+
+        if (port.empty())
+        {
+            continue;
+        }
+
+        m_localMacs[key] = {port, isStatic, 0};
+    }
+}
+
+void MacSync::replayLocalMacs()
+{
+    if (!m_fpmMode || !m_fpmInterface)
+    {
+        return;
+    }
+
+    for (auto& it : m_localMacs)
+    {
+        auto delimiter = it.first.find_first_of(':');
+        if (delimiter == string::npos)
+        {
+            continue;
+        }
+        sendLocalMac(it.first.substr(0, delimiter), it.first.substr(delimiter + 1),
+                     it.second, true);
+    }
+}
+
+/*
+ * The marker tells zebra to drop every local MAC it did not just receive, so
+ * sending it while STATE_DB is still filling would withdraw MACs that exist.
+ * orchagent owns STATE_DB FDB_TABLE, so the question is whether orchagent is
+ * far enough along for its silence to mean "no MACs" rather than "not yet".
+ *
+ * PortInitDone says orchagent finished creating ports, and a warm restart adds
+ * the ASIC's retained MACs afterwards during reconciliation.
+ */
+bool MacSync::isLocalMacViewComplete()
+{
+    std::vector<FieldValueTuple> values;
+    /* Retries are driven by port and FDB events, so without this only-once
+     * guard a boot logs one line per event: ~700 on a 500 port switch. */
+    bool firstCheckOfHold = !m_replayEndPending;
+
+    if (!m_appPortTableRead.get("PortInitDone", values))
+    {
+        if (firstCheckOfHold)
+        {
+            SWSS_LOG_NOTICE("MacSync: orchagent has not signalled PortInitDone, "
+                            "holding the end-of-replay marker");
+        }
+        return false;
+    }
+
+    if (WarmStart::isWarmStart())
+    {
+        WarmStart::WarmStartState state;
+
+        WarmStart::getWarmStartState("orchagent", state);
+        if (state != WarmStart::REPLAYED && state != WarmStart::RECONCILED)
+        {
+            if (firstCheckOfHold)
+            {
+                SWSS_LOG_NOTICE("MacSync: orchagent is still reconciling its warm "
+                                "restart, holding the end-of-replay marker");
+            }
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/*
+ * Deferring is the safe direction: zebra keeps MACs it might have swept, and
+ * the sweep still happens once STATE_DB is trustworthy. Local MAC adds are not
+ * held back, only the marker, so nothing is delayed except the withdrawal.
+ */
+void MacSync::trySendReplayEnd()
+{
+    if (!m_fpmMode || !m_fpmInterface)
+    {
+        return;
+    }
+
+    if (!isLocalMacViewComplete())
+    {
+        m_replayEndPending = true;
+        return;
+    }
+
+    m_replayEndPending = false;
+    sendReplayEnd();
+}
+
+void MacSync::sendReplayEnd()
+{
+    if (!m_fpmMode || !m_fpmInterface)
+    {
+        return;
+    }
+
+    struct nlmsghdr n{};
+
+    n.nlmsg_len = NLMSG_LENGTH(0);
+    n.nlmsg_flags = NLM_F_REQUEST;
+    n.nlmsg_type = RTM_FPM_MAC_REPLAY_END;
+    n.nlmsg_seq = m_generation;
+
+    if (!m_fpmInterface->send(&n))
+    {
+        SWSS_LOG_ERROR("MacSync: failed to send end-of-replay for generation %u",
+                       m_generation);
+        return;
+    }
+
+    SWSS_LOG_NOTICE("MacSync: replayed %zu local MACs, generation %u",
+                    m_localMacs.size(), m_generation);
+}
+
+/*
+ * orchagent signals PortInitDone here. A marker held because STATE_DB could not
+ * be trusted yet has no other wake-up: if orchagent comes up owning no MACs it
+ * publishes nothing to STATE_DB, so waiting on FDB traffic alone would hold the
+ * marker until the next FPM reconnect.
+ */
+void MacSync::processAppPort()
+{
+    std::deque<KeyOpFieldsValuesTuple> entries;
+
+    m_appPortTable.pops(entries);
+
+    if (m_replayEndPending)
+    {
+        trySendReplayEnd();
+    }
 }
 
 void MacSync::processStateFdb()
@@ -163,6 +675,13 @@ void MacSync::processStateFdb()
     for (auto& entry : entries)
     {
         processStateFdbEntry(entry);
+    }
+
+    /* orchagent publishing again is the signal that its silence would now mean
+     * "no MACs", which is what a held marker was waiting for. */
+    if (m_replayEndPending)
+    {
+        trySendReplayEnd();
     }
 }
 
@@ -281,6 +800,7 @@ void MacSync::sendLocalMac(const string& vlanName, const string& mac, LocalMac& 
     req.n.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg));
     req.n.nlmsg_flags = NLM_F_REQUEST | (add ? (NLM_F_CREATE | NLM_F_REPLACE) : 0);
     req.n.nlmsg_type = add ? RTM_NEWNEIGH : RTM_DELNEIGH;
+    req.n.nlmsg_seq = m_generation;
     req.ndm.ndm_family = AF_BRIDGE;
     req.ndm.ndm_ifindex = (int)ifindex;
     req.ndm.ndm_flags = NTF_MASTER | NTF_EXT_LEARNED;
@@ -411,14 +931,16 @@ void MacSync::onMacMsg(struct nlmsghdr *h, int len)
         /* By key, whoever wrote the row: one an earlier fpmsyncd or fdbsyncd in
          * kernel mode left behind is still zebra's to withdraw. */
         m_vxlanFdbTable.del(key);
+        m_remoteMacs.erase(key);
+        m_remoteMacsSeen.erase(key);
         SWSS_LOG_INFO("MacSync: removed remote MAC %s", key.c_str());
         return;
     }
 
     /* A MAC behind an Ethernet Segment reaches several VTEPs, so zebra resolves
-     * it to an L2 nexthop group and sends NDA_NH_ID with no NDA_DST. The group
-     * itself is published to L2_NEXTHOP_GROUP_TABLE by fdbsyncd, which keeps
-     * reading it from the kernel in either mac_sync_mode. */
+     * it to an L2 nexthop group and sends NDA_NH_ID with no NDA_DST. In fpm mode
+     * the group itself arrives on this channel and onFdbNhgMsg() publishes it to
+     * L2_NEXTHOP_GROUP_TABLE; in kernel mode fdbsyncd publishes it. */
     string nexthopGroup;
 
     if (nhid)
@@ -492,6 +1014,11 @@ void MacSync::onMacMsg(struct nlmsghdr *h, int len)
      * in one pop, it sees only the new row. */
     m_vxlanFdbTable.del(key);
     m_vxlanFdbTable.set(key, fvVector);
+    m_remoteMacs.insert(key);
+    if (m_remoteReplayPending)
+    {
+        m_remoteMacsSeen.insert(key);
+    }
 
     string dest = !nexthopGroup.empty() ? ("nexthop_group " + nexthopGroup)
                 : !esInterface.empty()  ? ("ifname " + esInterface)

@@ -153,6 +153,7 @@ int main(int argc, char **argv)
             s.addSelectable(&fpm);
             s.addSelectable(&netlink);
             s.addSelectable(macsync.getStateFdbTable());
+            s.addSelectable(macsync.getAppPortTable());
 
             if (sync.isSuppressionEnabled())
             {
@@ -205,14 +206,21 @@ int main(int argc, char **argv)
 
                 /*
                  * Wait on every selectable: the FPM connection (whose "readMe" reads the
-                 * FPM messages), netlink, and MacSync's STATE_DB FDB_TABLE for the local
-                 * MACs to send to zebra.
+                 * FPM messages), netlink, and MacSync's two tables, STATE_DB FDB_TABLE for
+                 * the local MACs to send to zebra and APPL_DB PORT_TABLE for orchagent's
+                 * readiness.
                  */
                 s.select(&temps, gSelectTimeout);
 
                 if (temps == (Selectable *)macsync.getStateFdbTable())
                 {
                     macsync.processStateFdb();
+                    continue;
+                }
+
+                if (temps == (Selectable *)macsync.getAppPortTable())
+                {
+                    macsync.processAppPort();
                     continue;
                 }
 

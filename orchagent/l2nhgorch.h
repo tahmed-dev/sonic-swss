@@ -25,6 +25,9 @@ public:
     bool isL2NextHop(const std::string &nhg_id);
     bool isBridgePortNhgSupported();
 
+    /* EVPN-MH workaround, drop with the SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT fix. */
+    bool getGroupSoleVtep(const std::string &nhg_id, std::string &vtep_ip) const;
+
 private:
     vector<Table*> m_appTables;
 
@@ -62,6 +65,10 @@ private:
     bool m_bridgePortNhgSupported = true;
     /* A refusal after a successful create is a real failure, not a missing feature. */
     bool m_bridgePortNhgCreated = false;
+
+    /* Membership as published in APPL_DB, kept even when the SAI group cannot be
+       created. EVPN-MH workaround, drop with it. */
+    unordered_map<string, vector<string>> m_nhg_members;
 
     bool deleteL2NextHop(string nhg_id);
     bool deleteL2NextHopGroup(string nhg_id);

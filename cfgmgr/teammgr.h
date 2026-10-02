@@ -26,6 +26,8 @@ private:
     Table m_cfgPortTable;
     Table m_cfgLagTable;
     Table m_cfgLagMemberTable;
+    Table m_cfgEvpnEsTable;
+    Table m_cfgEvpnMhGlobalTable;
     Table m_statePortTable;
     Table m_stateLagTable;
     Table m_stateMACsecIngressSATable;
@@ -35,12 +37,19 @@ private:
 
     std::set<std::string> m_lagList;
 
+    // Ethernet Segment LAGs started held while the EVPN MH startup delay runs
+    bool m_esHoldWindowOpen = false;
+    std::set<std::string> m_heldLags;
+
     MacAddress m_mac;
 
     void doTask(Consumer &consumer);
+    void doTask(SelectableTimer &timer);
     void doLagTask(Consumer &consumer);
     void doLagMemberTask(Consumer &consumer);
     void doPortUpdateTask(Consumer &consumer);
+
+    void armEsStartupHold();
 
     task_process_status addLag(const std::string &alias, int min_links, bool fall_back, bool fast_rate);
     bool removeLag(const std::string &alias);

@@ -16,6 +16,14 @@ sai_status_t mock_remove_fdb_entry(REMOVE_PARAMS(fdb))
     return mock_sai_fdb_api->remove_fdb_entry(REMOVE_ARGS(fdb));
 }
 
+sai_status_t mock_get_fdb_entry_attribute(
+    _In_ const sai_fdb_entry_t *fdb_entry,
+    _In_ uint32_t attr_count,
+    _Inout_ sai_attribute_t *attr_list)
+{
+    return mock_sai_fdb_api->get_fdb_entry_attribute(fdb_entry, attr_count, attr_list);
+}
+
 sai_status_t mock_flush_fdb_entries(
     _In_ sai_object_id_t switch_id,
     _In_ uint32_t attr_count,
@@ -34,6 +42,7 @@ void apply_sai_fdb_api_mock()
 
     sai_fdb_api->create_fdb_entry = mock_create_fdb_entry;
     sai_fdb_api->remove_fdb_entry = mock_remove_fdb_entry;
+    sai_fdb_api->get_fdb_entry_attribute = mock_get_fdb_entry_attribute;
     sai_fdb_api->flush_fdb_entries = mock_flush_fdb_entries;
 }
 

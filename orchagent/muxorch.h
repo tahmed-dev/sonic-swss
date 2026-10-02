@@ -310,6 +310,10 @@ public:
     sai_object_id_t getNextHopTunnelId(std::string tunnelKey, IpAddress& ipAddr);
     sai_object_id_t getTunnelNextHopId();
 
+    /* EVPN-MH workaround, drop once bridge port protection provides ECMP tunnel next hops. */
+    bool createEvpnMhTunnelRoute(IpPrefix pfx, sai_object_id_t vr_id);
+    bool removeEvpnMhTunnelRoute(IpPrefix pfx, sai_object_id_t vr_id);
+
     void updateRoute(const IpPrefix &pfx);
     bool isStandaloneTunnelRouteInstalled(const IpAddress& neighborIp);
 

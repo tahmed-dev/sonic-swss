@@ -169,7 +169,19 @@ typedef enum {
   RTM_FPM_ADD_EVPN_ES_BACKUP_NHG,
   /* Notify FPM about a delete of a backup NHG */
   RTM_FPM_DEL_EVPN_ES_BACKUP_NHG,
-  RTM_FPM_LAST = RTM_FPM_DEL_EVPN_ES_BACKUP_NHG,
+  /*
+   * End of a MAC replay generation. nlmsg_seq carries the generation.
+   *
+   * Generation 0 is never handed out by a replay. The sender uses it when
+   * mac_sync_mode leaves fpm, and the receiver treats every MAC it was
+   * given as stale, since nothing will refresh them again.
+   *
+   * Pinned to an explicit value: zebra keeps its own copy of this enum in
+   * zebra/kernel_netlink.h and the two must agree on the wire, so neither
+   * side may depend on its position.
+   */
+  RTM_FPM_MAC_REPLAY_END = 149,
+  RTM_FPM_LAST = RTM_FPM_MAC_REPLAY_END,
   RTM_FPM_MAX = RTM_FPM_LAST
 } rtm_fpm_msg_types_et;
 

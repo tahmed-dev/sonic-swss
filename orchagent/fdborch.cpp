@@ -650,12 +650,12 @@ void FdbOrch::update(sai_fdb_event_t        type,
 
         storeFdbEntryState(update);
         notify(SUBJECT_TYPE_FDB_CHANGE, &update);
+        /* Also on a plain local learn, not just on a move: a flush disables the neighbor
+           and the relearn that follows is not a move, so nothing else re-enables it.
+           No-op unless a neighbor with this VLAN and MAC is already known. */
+        gNeighOrch->processFDBAdd(update.entry);
         if (mac_move_local)
         {
-            /* Try to add local neighbor entry if exists
-             * Since this mac is at the local side now
-             */
-            gNeighOrch->processFDBAdd(update.entry);
             notifyTunnelOrch(port_old);
         }
 
@@ -1255,6 +1255,55 @@ void FdbOrch::doTask(Consumer& consumer)
 
             if(origin == FDB_ORIGIN_VXLAN_ADVERTIZED)
             {
+                /* Evaluated before VTEP so that a group which cannot be realised can
+                   fall back to it and reuse the tunnel port resolution below. */
+                if (dest_type == FdbDest::NEXTHOPGROUP) {
+                    /* get the port_name from l2nhgorch so that we can populate the port structure  */
+                    if (!gL2NhgOrch->hasActiveL2Nhg(dest_value))
+                    {
+                        /*
+                         * EVPN-MH workaround. The platform rejects
+                         * SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT, so the group never becomes
+                         * active and the MAC would be dropped, blackholing the host. When
+                         * the group resolves to a single remote VTEP, program it as a
+                         * conventional remote MAC instead, which needs only the tunnel
+                         * bridge port. Remove once the group type is supported.
+                         */
+                        string sole_vtep;
+                        if (gL2NhgOrch->getGroupSoleVtep(dest_value, sole_vtep))
+                        {
+                            SWSS_LOG_INFO("L2 Next Hop Group %s unavailable, using peer VTEP %s for %s",
+                                          dest_value.c_str(), sole_vtep.c_str(),
+                                          entry.mac.to_string().c_str());
+                            dest_type = FdbDest::VTEP;
+                            dest_value = sole_vtep;
+                        }
+                        else if (!gL2NhgOrch->isBridgePortNhgSupported())
+                        {
+                            /* The group never becomes active: drop the MAC instead of keeping it
+                             * pending, which would also fail a warm restore. */
+                            auto existing = m_entries.find(entry);
+                            if (existing != m_entries.end() && existing->second.origin == origin)
+                            {
+                                removeFdbEntry(entry, origin);
+                            }
+                            SWSS_LOG_INFO("L2 Next Hop Group %s not supported, remote MAC %s not programmed",
+                                          dest_value.c_str(), entry.mac.to_string().c_str());
+                            it = consumer.m_toSync.erase(it);
+                            continue;
+                        }
+                        else
+                        {
+                            SWSS_LOG_INFO("L2 Next Hop Group %s is not known/active yet", dest_value.c_str());
+                            it++;
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        port = gL2NhgOrch->getNextHopGroupPortName(dest_value);
+                    }
+                }
                 if (dest_type == FdbDest::VTEP) {
                     VxlanTunnelOrch* tunnel_orch = gDirectory.get<VxlanTunnelOrch*>();
                     if (tunnel_orch->isDipTunnelsSupported())
@@ -1277,30 +1326,6 @@ void FdbOrch::doTask(Consumer& consumer)
                         }
                         port = tunnel_orch->getTunnelPortName(sip_tunnel->getSrcIP().to_string(), true);
                     }
-                }
-                if (dest_type == FdbDest::NEXTHOPGROUP) {
-                    /* get the port_name from l2nhgorch so that we can populate the port structure  */
-                    if (!gL2NhgOrch->hasActiveL2Nhg(dest_value))
-                    {
-                        if (!gL2NhgOrch->isBridgePortNhgSupported())
-                        {
-                            /* The group never becomes active: drop the MAC instead of keeping it
-                             * pending, which would also fail a warm restore. */
-                            auto existing = m_entries.find(entry);
-                            if (existing != m_entries.end() && existing->second.origin == origin)
-                            {
-                                removeFdbEntry(entry, origin);
-                            }
-                            SWSS_LOG_INFO("L2 Next Hop Group %s not supported, remote MAC %s not programmed",
-                                          dest_value.c_str(), entry.mac.to_string().c_str());
-                            it = consumer.m_toSync.erase(it);
-                            continue;
-                        }
-                        SWSS_LOG_INFO("L2 Next Hop Group %s is not known/active yet", dest_value.c_str());
-                        it++;
-                        continue;
-                    }
-                    port = gL2NhgOrch->getNextHopGroupPortName(dest_value);
                 }
                 if (dest_type == FdbDest::IFNAME) {
                     port = dest_value;
@@ -2019,6 +2044,7 @@ bool FdbOrch::addFdbEntry(const FdbEntry& entry, const string& port_name,
     FdbOrigin oldOrigin = FDB_ORIGIN_INVALID ;
     bool macUpdate = false;
     bool macMoveLocalToRemote = false;
+    bool macMoveRemoteToLocal = false;
     bool macFlushPending = false;
 
     auto it = m_entries.find(entry);
@@ -2242,6 +2268,7 @@ bool FdbOrch::addFdbEntry(const FdbEntry& entry, const string& port_name,
         attr.id = SAI_FDB_ENTRY_ATTR_ENDPOINT_IP;
         attr.value.ipaddr = ipaddr;
         attrs.push_back(attr);
+        macMoveRemoteToLocal = true;
     }
 
     if (macUpdate && (oldOrigin == FDB_ORIGIN_VXLAN_ADVERTIZED))
@@ -2374,6 +2401,15 @@ bool FdbOrch::addFdbEntry(const FdbEntry& entry, const string& port_name,
 
     m_entries[entry] = storeFdbData;
 
+    if (macMoveRemoteToLocal)
+    {
+        /* Mirror of the local-to-remote teardown above. Called after m_entries is updated
+           because neighorch refuses to program an adjacency while its cached lookup still
+           reports the MAC on a tunnel bridge port.
+         */
+        gNeighOrch->processFDBAdd(entry);
+    }
+
     m_entries_by_port[port.m_alias].push_back(entry);
 
     string key = "Vlan" + to_string(vlan.m_vlan_info.vlan_id) + ":" + entry.mac.to_string();
@@ -2438,6 +2474,26 @@ bool FdbOrch::addFdbEntry(const FdbEntry& entry, const string& port_name,
     notify(SUBJECT_TYPE_FDB_CHANGE, &update);
 
     return true;
+}
+
+/* A local learn can replace an allow-move remote MAC in the ASIC while its LEARN notification is still queued. */
+static bool isRemoteFdbLearnedLocally(const sai_fdb_entry_t &fdb_entry, const FdbData &fdbData, const Port &port)
+{
+    if (fdbData.origin != FDB_ORIGIN_VXLAN_ADVERTIZED || !fdbData.allow_mac_move ||
+        port.m_learn_mode != SAI_BRIDGE_PORT_FDB_LEARNING_MODE_DISABLE)
+    {
+        return false;
+    }
+
+    sai_attribute_t attr;
+    attr.id = SAI_FDB_ENTRY_ATTR_TYPE;
+    attr.value.s32 = SAI_FDB_ENTRY_TYPE_STATIC;
+
+    sai_status_t status = sai_fdb_api->get_fdb_entry_attribute(&fdb_entry, 1, &attr);
+    SWSS_LOG_INFO("FdbOrch RemoveFDBEntry: hardware type of remote mac on %s: status %d type %d",
+                  port.m_alias.c_str(), status, attr.value.s32);
+
+    return status == SAI_STATUS_SUCCESS && attr.value.s32 == SAI_FDB_ENTRY_TYPE_DYNAMIC;
 }
 
 bool FdbOrch::removeFdbEntry(const FdbEntry& entry, FdbOrigin origin)
@@ -2530,15 +2586,23 @@ bool FdbOrch::removeFdbEntry(const FdbEntry& entry, FdbOrigin origin)
     memcpy(fdb_entry.mac_address, entry.mac.getMac(), sizeof(sai_mac_t));
     fdb_entry.bv_id = entry.bv_id;
 
-    status = sai_fdb_api->remove_fdb_entry(&fdb_entry);
-    if (status != SAI_STATUS_SUCCESS)
+    if (isRemoteFdbLearnedLocally(fdb_entry, fdbData, port))
     {
-        SWSS_LOG_ERROR("FdbOrch RemoveFDBEntry: Failed to remove FDB entry. mac=%s, bv_id=0x%" PRIx64,
-                       entry.mac.to_string().c_str(), entry.bv_id);
-        task_process_status handle_status = handleSaiRemoveStatus(SAI_API_FDB, status); //FIXME: it should be based on status. Some could be retried. some not
-        if (handle_status != task_success)
+        SWSS_LOG_NOTICE("FdbOrch RemoveFDBEntry: mac=%s bv_id=0x%" PRIx64 " was already learned locally in hardware, keeping it",
+                        entry.mac.to_string().c_str(), entry.bv_id);
+    }
+    else
+    {
+        status = sai_fdb_api->remove_fdb_entry(&fdb_entry);
+        if (status != SAI_STATUS_SUCCESS)
         {
-            return parseHandleSaiStatusFailure(handle_status);
+            SWSS_LOG_ERROR("FdbOrch RemoveFDBEntry: Failed to remove FDB entry. mac=%s, bv_id=0x%" PRIx64,
+                           entry.mac.to_string().c_str(), entry.bv_id);
+            task_process_status handle_status = handleSaiRemoveStatus(SAI_API_FDB, status); //FIXME: it should be based on status. Some could be retried. some not
+            if (handle_status != task_success)
+            {
+                return parseHandleSaiStatusFailure(handle_status);
+            }
         }
     }
 

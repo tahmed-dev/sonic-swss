@@ -819,10 +819,16 @@ bool L2NhgOrch::updateL2Nhg(string& key, KeyOpFieldsValuesTuple& t, Consumer& co
         }
         else if (!isBridgePortNhgSupported())
         {
+            /* Membership feeds getGroupSoleVtep(). EVPN-MH workaround, drop with it. */
+            m_nhg_members[nhg_id] = tokenize(nh_value, NHG_DELIMITER);
             SWSS_LOG_INFO("updateL2Nhg: skipping L2 next hop group %s, not supported", nhg_id.c_str());
         }
         else
         {
+            /* Record membership before the SAI call, which fails on platforms without
+               SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT. EVPN-MH workaround, drop with it. */
+            m_nhg_members[nhg_id] = tokenize(nh_value, NHG_DELIMITER);
+
             //Adding L2 Next hop members to the next hop group
             if (!addL2NextHopGroupEntry(nhg_id, nh_value, source_vtep))
             {
@@ -872,6 +878,10 @@ bool L2NhgOrch::deleteL2Nhg(string& key, Consumer& consumer)
     {
         SWSS_LOG_ERROR("Can't delete L2NHG '%s': does not exist", nh_id.c_str());
     }
+
+    /* EVPN-MH workaround, drop with it. */
+    m_nhg_members.erase(nh_id);
+
     return true;
 }
 
@@ -969,6 +979,45 @@ bool L2NhgOrch::hasActiveL2Nhg(const std::string &nhg_id)
 bool L2NhgOrch::isL2NextHop(const std::string &nhg_id)
 {
     return (m_nhg_vtep.find(nhg_id) != m_nhg_vtep.end());
+}
+
+/*
+ * EVPN-MH workaround: resolve a next hop group to its remote VTEP, but only when
+ * the group has exactly one, since without a SAI group there is no way to choose
+ * between several. Uses the membership published in APPL_DB, which is available
+ * even though the SAI group could not be created. Drop with the workaround.
+ */
+bool L2NhgOrch::getGroupSoleVtep(const std::string &nhg_id, std::string &vtep_ip) const
+{
+    vtep_ip.clear();
+
+    auto members = m_nhg_members.find(nhg_id);
+    if (members == m_nhg_members.end())
+    {
+        return false;
+    }
+
+    for (const auto &member : members->second)
+    {
+        auto vtep = m_nhg_vtep.find(member);
+        if (vtep == m_nhg_vtep.end() || vtep->second.ip.empty())
+        {
+            vtep_ip.clear();
+            return false;
+        }
+
+        if (vtep_ip.empty())
+        {
+            vtep_ip = vtep->second.ip;
+        }
+        else if (vtep_ip != vtep->second.ip)
+        {
+            vtep_ip.clear();
+            return false;
+        }
+    }
+
+    return !vtep_ip.empty();
 }
 
 unsigned long L2NhgOrch::getNumL2NhgNextHops(const std::string &nhg_id)

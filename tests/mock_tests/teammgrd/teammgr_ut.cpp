@@ -1,6 +1,7 @@
 #include "gtest/gtest.h"
 #include "../mock_table.h"
 #include "teammgr.h"
+#include "timer.h"
 #include <dlfcn.h>
 #include <net/if.h>
 #include <netlink/addr.h>
@@ -525,5 +526,99 @@ namespace teammgr_ut
         EXPECT_TRUE(std::any_of(values.begin(), values.end(), [](const auto &fv) {
             return fvField(fv) == "system_mac" && fvValue(fv) == "02:03:04:05:06:07";
         }));
+    }
+
+    static std::string teamdCommandFor(const std::string &lag)
+    {
+        for (const auto &cmd : mockCallArgs)
+        {
+            if (cmd.find("/usr/bin/teamd -r -t " + lag + " ") != std::string::npos)
+            {
+                return cmd;
+            }
+        }
+        return "";
+    }
+
+    static void setEthernetSegment(swss::DBConnector *db, const std::string &lag)
+    {
+        swss::Table(db, "EVPN_ETHERNET_SEGMENT").set(lag, {
+            {"esi", "AUTO"},
+            {"type", "TYPE_3_MAC_BASED"}
+        });
+    }
+
+    static swss::ExecutableTimer *startupDelayTimer(swss::TeamMgr &teammgr)
+    {
+        for (auto *selectable : teammgr.getSelectables())
+        {
+            if (auto *timer = dynamic_cast<swss::ExecutableTimer *>(selectable))
+            {
+                return timer;
+            }
+        }
+        return nullptr;
+    }
+
+    TEST_F(TeamMgrTest, testEsLagHeldForStartupDelay)
+    {
+        swss::Table(m_config_db.get(), "EVPN_MH_GLOBAL").set("default", {{"startup_delay", "120"}});
+        setEthernetSegment(m_config_db.get(), "PortChannel121");
+        setEthernetSegment(m_config_db.get(), "PortChannel122");
+
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel121", {{"admin_status", "up"}, {"mtu", "9100"}});
+        cfg_lag_table.set("PortChannel130", {{"admin_status", "up"}, {"mtu", "9100"}});
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+
+        EXPECT_NE(teamdCommandFor("PortChannel121").find("\"hold\":true"), std::string::npos);
+        ASSERT_FALSE(teamdCommandFor("PortChannel130").empty());
+        EXPECT_EQ(teamdCommandFor("PortChannel130").find("\"hold\""), std::string::npos);
+
+        auto timer = startupDelayTimer(teammgr);
+        ASSERT_NE(timer, nullptr);
+        mockCallArgs.clear();
+        timer->execute();
+        ASSERT_EQ(mockCallArgs.size(), 1u);
+        EXPECT_EQ(mockCallArgs[0], "/usr/bin/teamdctl \"PortChannel121\" state item set runner.hold false");
+
+        // An Ethernet Segment created after the delay expired is not held.
+        mockCallArgs.clear();
+        cfg_lag_table.set("PortChannel122", {{"admin_status", "up"}, {"mtu", "9100"}});
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+        ASSERT_FALSE(teamdCommandFor("PortChannel122").empty());
+        EXPECT_EQ(teamdCommandFor("PortChannel122").find("\"hold\""), std::string::npos);
+    }
+
+    TEST_F(TeamMgrTest, testNoEsHoldWithZeroStartupDelay)
+    {
+        swss::Table(m_config_db.get(), "EVPN_MH_GLOBAL").set("default", {{"startup_delay", "0"}});
+        setEthernetSegment(m_config_db.get(), "PortChannel121");
+
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel121", {{"admin_status", "up"}, {"mtu", "9100"}});
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+
+        ASSERT_FALSE(teamdCommandFor("PortChannel121").empty());
+        EXPECT_EQ(teamdCommandFor("PortChannel121").find("\"hold\""), std::string::npos);
+        EXPECT_EQ(startupDelayTimer(teammgr), nullptr);
+    }
+
+    TEST_F(TeamMgrTest, testNoEsHoldWithoutEthernetSegments)
+    {
+        swss::TeamMgr teammgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_lag_tables);
+        swss::Table cfg_lag_table(m_config_db.get(), CFG_LAG_TABLE_NAME);
+        cfg_lag_table.set("PortChannel121", {{"admin_status", "up"}, {"mtu", "9100"}});
+        teammgr.addExistingData(&cfg_lag_table);
+        teammgr.doTask();
+
+        ASSERT_FALSE(teamdCommandFor("PortChannel121").empty());
+        EXPECT_EQ(teamdCommandFor("PortChannel121").find("\"hold\""), std::string::npos);
+        EXPECT_EQ(startupDelayTimer(teammgr), nullptr);
     }
 }

@@ -2782,6 +2782,97 @@ bool MuxOrch::delOperation(const Request& request)
     return true;
 }
 
+/*
+ * EVPN-MH workaround. muxorch's own route helpers are hardcoded to the default virtual
+ * router, but a tenant host sits in its own VRF, so carry the vr_id explicitly.
+ * Drop with the rest of the workaround.
+ */
+static sai_status_t create_route_vrf(IpPrefix &pfx, sai_object_id_t vr_id, sai_object_id_t nh)
+{
+    sai_route_entry_t route_entry;
+    route_entry.switch_id = gSwitchId;
+    route_entry.vr_id = vr_id;
+    copy(route_entry.destination, pfx);
+    subnet(route_entry.destination, route_entry.destination);
+
+    sai_attribute_t attr;
+    vector<sai_attribute_t> attrs;
+
+    attr.id = SAI_ROUTE_ENTRY_ATTR_PACKET_ACTION;
+    attr.value.s32 = SAI_PACKET_ACTION_FORWARD;
+    attrs.push_back(attr);
+
+    attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+    attr.value.oid = nh;
+    attrs.push_back(attr);
+
+    sai_status_t status = sai_route_api->create_route_entry(&route_entry, (uint32_t)attrs.size(), attrs.data());
+
+    /* routeorch may already own a route for this host, in which case creating it is a no-op and
+       the stale next hop survives. Repointing it with set_route_entry_attribute leaves the entry
+       resolving to the old egress, so tear it down and program it again from scratch. */
+    if (status == SAI_STATUS_ITEM_ALREADY_EXISTS)
+    {
+        sai_route_api->remove_route_entry(&route_entry);
+        status = sai_route_api->create_route_entry(&route_entry, (uint32_t)attrs.size(), attrs.data());
+    }
+
+    return status;
+}
+
+static sai_status_t remove_route_vrf(IpPrefix &pfx, sai_object_id_t vr_id)
+{
+    sai_route_entry_t route_entry;
+    route_entry.switch_id = gSwitchId;
+    route_entry.vr_id = vr_id;
+    copy(route_entry.destination, pfx);
+    subnet(route_entry.destination, route_entry.destination);
+
+    return sai_route_api->remove_route_entry(&route_entry);
+}
+
+bool MuxOrch::createEvpnMhTunnelRoute(IpPrefix pfx, sai_object_id_t vr_id)
+{
+    if (mux_peer_switch_.isZero())
+    {
+        return false;
+    }
+
+    sai_object_id_t nh = createNextHopTunnel(MUX_TUNNEL, mux_peer_switch_);
+    if (nh == SAI_NULL_OBJECT_ID)
+    {
+        SWSS_LOG_ERROR("EVPN-MH: no tunnel next hop to peer %s for %s",
+                       mux_peer_switch_.to_string().c_str(), pfx.to_string().c_str());
+        return false;
+    }
+
+    sai_status_t status = create_route_vrf(pfx, vr_id, nh);
+    if (status != SAI_STATUS_SUCCESS && status != SAI_STATUS_ITEM_ALREADY_EXISTS)
+    {
+        SWSS_LOG_ERROR("EVPN-MH: failed to add backup route %s vr 0x%" PRIx64 ", rv:%d",
+                       pfx.to_string().c_str(), vr_id, status);
+        return false;
+    }
+
+    SWSS_LOG_NOTICE("EVPN-MH: backup route %s via tunnel to %s",
+                    pfx.to_string().c_str(), mux_peer_switch_.to_string().c_str());
+    return true;
+}
+
+bool MuxOrch::removeEvpnMhTunnelRoute(IpPrefix pfx, sai_object_id_t vr_id)
+{
+    sai_status_t status = remove_route_vrf(pfx, vr_id);
+    if (status != SAI_STATUS_SUCCESS && status != SAI_STATUS_ITEM_NOT_FOUND)
+    {
+        SWSS_LOG_ERROR("EVPN-MH: failed to remove backup route %s vr 0x%" PRIx64 ", rv:%d",
+                       pfx.to_string().c_str(), vr_id, status);
+        return false;
+    }
+
+    SWSS_LOG_NOTICE("EVPN-MH: removed backup route %s", pfx.to_string().c_str());
+    return true;
+}
+
 void MuxOrch::createStandaloneTunnelRoute(IpAddress neighborIp)
 {
     SWSS_LOG_INFO("Creating standalone tunnel route for neighbor %s", neighborIp.to_string().c_str());

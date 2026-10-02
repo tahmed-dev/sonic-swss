@@ -1,6 +1,12 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <net/if.h>
+#include <net/if_arp.h>
+#include <net/ethernet.h>
+#include <netpacket/packet.h>
+#include <sys/ioctl.h>
+#include <errno.h>
+#include <string.h>
 #include <unistd.h>
 #include <linux/neighbour.h>
 #include <netlink/msg.h>
@@ -42,6 +48,100 @@ static bool send_message(struct nl_sock *sk, struct nl_msg *msg)
     } while(0);
 
     nlmsg_free(msg);
+    return rc;
+}
+
+/*
+ * A resolve request only nudges the kernel neighbour state machine. When the entry already
+ * holds a valid lladdr, which is the case for anything zebra owns, the kernel has nothing to
+ * resolve and never puts a request on the wire, so the neighbour is only revalidated if the
+ * host happens to transmit. Ask for it directly instead.
+ */
+static bool send_arp_request(const std::string &alias, const IpAddress &target)
+{
+    if (!target.isV4())
+    {
+        return false;
+    }
+
+    int fd = socket(AF_PACKET, SOCK_DGRAM, htons(ETHERTYPE_ARP));
+    if (fd < 0)
+    {
+        SWSS_LOG_ERROR("ARP socket failed on '%s': %s", alias.c_str(), strerror(errno));
+        return false;
+    }
+
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, alias.c_str(), IFNAMSIZ - 1);
+
+    bool rc = false;
+    do
+    {
+        if (ioctl(fd, SIOCGIFINDEX, &ifr) < 0)
+        {
+            SWSS_LOG_ERROR("ARP ifindex failed on '%s': %s", alias.c_str(), strerror(errno));
+            break;
+        }
+        int ifindex = ifr.ifr_ifindex;
+
+        if (ioctl(fd, SIOCGIFHWADDR, &ifr) < 0)
+        {
+            SWSS_LOG_ERROR("ARP hwaddr failed on '%s': %s", alias.c_str(), strerror(errno));
+            break;
+        }
+        uint8_t sha[ETHER_ADDR_LEN];
+        memcpy(sha, ifr.ifr_hwaddr.sa_data, ETHER_ADDR_LEN);
+
+        if (ioctl(fd, SIOCGIFADDR, &ifr) < 0)
+        {
+            SWSS_LOG_ERROR("ARP srcaddr failed on '%s': %s", alias.c_str(), strerror(errno));
+            break;
+        }
+        uint32_t spa = ((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr.s_addr;
+        uint32_t tpa = target.getIp().ip_addr.ipv4_addr;
+
+        /* arphdr is 8 bytes of 2-byte fields followed by byte arrays, so this lays out
+           with no padding and needs no packed attribute. */
+        struct {
+            struct arphdr hdr;
+            uint8_t sha[ETHER_ADDR_LEN];
+            uint8_t spa[4];
+            uint8_t tha[ETHER_ADDR_LEN];
+            uint8_t tpa[4];
+        } pkt;
+
+        memset(&pkt, 0, sizeof(pkt));
+        pkt.hdr.ar_hrd = htons(ARPHRD_ETHER);
+        pkt.hdr.ar_pro = htons(ETHERTYPE_IP);
+        pkt.hdr.ar_hln = ETHER_ADDR_LEN;
+        pkt.hdr.ar_pln = sizeof(pkt.spa);
+        pkt.hdr.ar_op = htons(ARPOP_REQUEST);
+        memcpy(pkt.sha, sha, ETHER_ADDR_LEN);
+        memcpy(pkt.spa, &spa, sizeof(pkt.spa));
+        memcpy(pkt.tpa, &tpa, sizeof(pkt.tpa));
+
+        struct sockaddr_ll sll;
+        memset(&sll, 0, sizeof(sll));
+        sll.sll_family = AF_PACKET;
+        sll.sll_protocol = htons(ETHERTYPE_ARP);
+        sll.sll_ifindex = ifindex;
+        sll.sll_halen = ETHER_ADDR_LEN;
+        memset(sll.sll_addr, 0xff, ETHER_ADDR_LEN);
+
+        if (sendto(fd, &pkt, sizeof(pkt), 0, (struct sockaddr *)&sll, sizeof(sll)) < 0)
+        {
+            SWSS_LOG_ERROR("ARP send failed for '%s' on '%s': %s",
+                           target.to_string().c_str(), alias.c_str(), strerror(errno));
+            break;
+        }
+
+        SWSS_LOG_INFO("Sent ARP request for '%s' on '%s'",
+                      target.to_string().c_str(), alias.c_str());
+        rc = true;
+    } while (0);
+
+    close(fd);
     return rc;
 }
 
@@ -446,6 +546,9 @@ void NbrMgr::doResolveNeighTask(Consumer &consumer)
         {
             SWSS_LOG_ERROR("Neigh entry resolve failed for '%s'", kfvKey(t).c_str());
         }
+
+        send_arp_request(alias, ip);
+
         it = consumer.m_toSync.erase(it);
     }
 }

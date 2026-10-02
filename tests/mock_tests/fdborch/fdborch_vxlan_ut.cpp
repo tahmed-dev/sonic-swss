@@ -452,6 +452,11 @@ ACTION_P(SaveSAIAttrs, sai_attr_dest)
     memcpy(sai_attr_dest, arg2, sizeof(sai_attribute_t) * arg1);
 }
 
+ACTION_P(SetFdbEntryType, type)
+{
+    arg2[0].value.s32 = type;
+}
+
 namespace fdborch_vxlan_ut
 {
     using ::testing::Eq;
@@ -575,6 +580,99 @@ namespace fdborch_vxlan_ut
         /* Make sure fdb_count is decremented as expected */
         ASSERT_EQ(m_portsOrch->m_portList[VLAN40].m_fdb_count, 0);
         ASSERT_EQ(m_portsOrch->m_portList[VXLAN_REMOTE].m_fdb_count, 0);
+    }
+
+    /* Remote MAC on an EVPN tunnel port, which has hardware learning disabled. */
+    static void addRemoteVtepMac(std::shared_ptr<PortsOrch> portsOrch, DBConnector *appDb)
+    {
+        Table portTable = Table(appDb, APP_PORT_TABLE_NAME);
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+        portsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(portsOrch.get())->doTask();
+
+        setUpVlan(portsOrch.get());
+        setUpPort(portsOrch.get());
+        setUpVxlanPort(portsOrch.get());
+        setUpVlanMember(portsOrch.get());
+        setUpVxlanMember(portsOrch.get());
+        portsOrch->m_portList[VXLAN_REMOTE].m_learn_mode = SAI_BRIDGE_PORT_FDB_LEARNING_MODE_DISABLE;
+
+        Table vxlanFdbTable = Table(appDb, "VXLAN_FDB_TABLE");
+        vxlanFdbTable.set("Vlan40:7c:fe:90:12:22:ec", {
+            {"vni", "40"},
+            {"type", "dynamic"},
+            {"remote_vtep", "1.1.1.1"}
+        });
+        gFdbOrch->addExistingData(&vxlanFdbTable);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+    }
+
+    static void withdrawRemoteVtepMac()
+    {
+        auto consumer = dynamic_cast<Consumer *>(gFdbOrch->getExecutor("VXLAN_FDB_TABLE"));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({"Vlan40:7c:fe:90:12:22:ec", "DEL", {}});
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+    }
+
+    /*
+     * The ASIC has already replaced the remote MAC with a local learn when the
+     * withdrawal is processed, and that LEARN is still queued. Removing by key
+     * would delete the new local entry.
+     */
+    TEST_F(VxlanFdbOrchTest, RemoteMacWithdrawKeepsEntryLearnedLocallyInHw)
+    {
+        addRemoteVtepMac(m_portsOrch, m_app_db.get());
+        ASSERT_EQ(m_portsOrch->m_portList[VXLAN_REMOTE].m_fdb_count, 1);
+
+        FdbEntry entry;
+        entry.mac = MacAddress("7c:fe:90:12:22:ec");
+        entry.bv_id = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+        ASSERT_TRUE(gFdbOrch->m_entries.at(entry).allow_mac_move);
+
+        EXPECT_CALL(*mock_sai_fdb_api, get_fdb_entry_attribute(_, 1, _))
+            .WillOnce(::testing::DoAll(SetFdbEntryType(SAI_FDB_ENTRY_TYPE_DYNAMIC),
+                                       ::testing::Return(SAI_STATUS_SUCCESS)));
+        EXPECT_CALL(*mock_sai_fdb_api, remove_fdb_entry(_)).Times(0);
+
+        withdrawRemoteVtepMac();
+
+        ASSERT_EQ(gFdbOrch->m_entries.count(entry), 0u);
+        ASSERT_EQ(m_portsOrch->m_portList[VXLAN_REMOTE].m_fdb_count, 0);
+        ASSERT_EQ(m_portsOrch->m_portList[VLAN40].m_fdb_count, 0);
+
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_LEARNED, {0x7c, 0xfe, 0x90, 0x12, 0x22, 0xec},
+                      m_portsOrch->m_portList[ETH0].m_bridge_port_id, entry.bv_id);
+
+        auto it = gFdbOrch->m_entries.find(entry);
+        ASSERT_NE(it, gFdbOrch->m_entries.end());
+        ASSERT_EQ(it->second.bridge_port_id, m_portsOrch->m_portList[ETH0].m_bridge_port_id);
+        ASSERT_EQ(it->second.origin, FDB_ORIGIN_LEARN);
+        ASSERT_EQ(m_portsOrch->m_portList[ETH0].m_fdb_count, 1);
+        ASSERT_EQ(m_portsOrch->m_portList[VLAN40].m_fdb_count, 1);
+    }
+
+    TEST_F(VxlanFdbOrchTest, RemoteMacWithdrawRemovesEntryStillRemoteInHw)
+    {
+        addRemoteVtepMac(m_portsOrch, m_app_db.get());
+        ASSERT_EQ(m_portsOrch->m_portList[VXLAN_REMOTE].m_fdb_count, 1);
+
+        EXPECT_CALL(*mock_sai_fdb_api, get_fdb_entry_attribute(_, 1, _))
+            .WillOnce(::testing::DoAll(SetFdbEntryType(SAI_FDB_ENTRY_TYPE_STATIC),
+                                       ::testing::Return(SAI_STATUS_SUCCESS)));
+        EXPECT_CALL(*mock_sai_fdb_api, remove_fdb_entry(_)).Times(1);
+
+        withdrawRemoteVtepMac();
+
+        ASSERT_EQ(m_portsOrch->m_portList[VXLAN_REMOTE].m_fdb_count, 0);
+        ASSERT_EQ(m_portsOrch->m_portList[VLAN40].m_fdb_count, 0);
     }
 
     /* The SAI attribute union has uninitialised padding, so render only the

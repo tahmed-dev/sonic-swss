@@ -158,6 +158,9 @@ private:
     /* Existing neighbors re-resolved by processFDBResolve(), awaiting a kernel update */
     std::set<NeighborEntry> m_neighborToRefresh;
 
+    /* EVPN-MH workaround: neighbors currently reached through the peer tunnel. */
+    std::set<NeighborEntry> m_evpnMhDetoured;
+
     EntityBulker<sai_neighbor_api_t> gNeighBulker;
     ObjectBulker<sai_next_hop_api_t> gNextHopBulker;
 
@@ -176,6 +179,7 @@ private:
                                     sai_object_id_t next_hop_id, bool is_active);
     bool removePrefixRouteForNeighbor(const IpAddress& ip_address, sai_object_id_t vrf_id);
     void processFDBFlushUpdate(const FdbFlushUpdate &);
+    void probeEvpnMhDetoured(const Port &port);
 
     void doTask(Consumer &consumer);
     void doVoqSystemNeighTask(Consumer &consumer);

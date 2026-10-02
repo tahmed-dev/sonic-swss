@@ -2,6 +2,7 @@
 #include "teammgr.h"
 #include "logger.h"
 #include "shellcmd.h"
+#include "timer.h"
 #include "tokenize.h"
 #include "warm_restart.h"
 #include "portmgr.h"
@@ -25,6 +26,9 @@
 using namespace std;
 using namespace swss;
 
+#define EVPN_MH_STARTUP_DELAY_DEFAULT 300
+#define ES_HOLD_RELEASE_RETRY_SECONDS 1
+
 
 TeamMgr::TeamMgr(DBConnector *confDb, DBConnector *applDb, DBConnector *statDb,
         const vector<TableConnector> &tables) :
@@ -33,6 +37,8 @@ TeamMgr::TeamMgr(DBConnector *confDb, DBConnector *applDb, DBConnector *statDb,
     m_cfgPortTable(confDb, CFG_PORT_TABLE_NAME),
     m_cfgLagTable(confDb, CFG_LAG_TABLE_NAME),
     m_cfgLagMemberTable(confDb, CFG_LAG_MEMBER_TABLE_NAME),
+    m_cfgEvpnEsTable(confDb, "EVPN_ETHERNET_SEGMENT"),
+    m_cfgEvpnMhGlobalTable(confDb, "EVPN_MH_GLOBAL"),
     m_appPortTable(applDb, APP_PORT_TABLE_NAME),
     m_appLagTable(applDb, APP_LAG_TABLE_NAME),
     m_statePortTable(statDb, STATE_PORT_TABLE_NAME),
@@ -63,6 +69,80 @@ TeamMgr::TeamMgr(DBConnector *confDb, DBConnector *applDb, DBConnector *statDb,
     }
 
     m_mac = MacAddress(it->second);
+
+    armEsStartupHold();
+}
+
+// Hosts must not use an Ethernet Segment link before this switch can forward.
+void TeamMgr::armEsStartupHold()
+{
+    SWSS_LOG_ENTER();
+
+    vector<string> esKeys;
+    m_cfgEvpnEsTable.getKeys(esKeys);
+    if (esKeys.empty() || WarmStart::isWarmStart())
+    {
+        return;
+    }
+
+    int delay = EVPN_MH_STARTUP_DELAY_DEFAULT;
+    string value;
+    if (m_cfgEvpnMhGlobalTable.hget("default", "startup_delay", value))
+    {
+        try
+        {
+            delay = stoi(value);
+        }
+        catch (const exception &)
+        {
+            SWSS_LOG_ERROR("Invalid EVPN MH startup_delay %s, using %d", value.c_str(), delay);
+        }
+    }
+    if (delay <= 0)
+    {
+        return;
+    }
+
+    auto timer = new SelectableTimer(timespec { .tv_sec = delay, .tv_nsec = 0 });
+    addExecutor(new ExecutableTimer(timer, this, "EVPN_MH_STARTUP_DELAY_TIMER"));
+    timer->start();
+    m_esHoldWindowOpen = true;
+
+    SWSS_LOG_NOTICE("Holding EVPN Ethernet Segment port channels for the %d s startup delay", delay);
+}
+
+void TeamMgr::doTask(SelectableTimer &timer)
+{
+    SWSS_LOG_ENTER();
+
+    m_esHoldWindowOpen = false;
+
+    for (auto it = m_heldLags.begin(); it != m_heldLags.end();)
+    {
+        stringstream cmd;
+        string res;
+
+        // teamdctl <port_channel_name> state item set runner.hold false
+        cmd << TEAMDCTL_CMD << " " << shellquote(*it) << " state item set runner.hold false";
+        if (exec(cmd.str(), res) != 0)
+        {
+            SWSS_LOG_WARN("Failed to release the EVPN MH startup hold on port channel %s, retry...", it->c_str());
+            ++it;
+            continue;
+        }
+
+        SWSS_LOG_NOTICE("Released the EVPN MH startup hold on port channel %s", it->c_str());
+        it = m_heldLags.erase(it);
+    }
+
+    if (m_heldLags.empty())
+    {
+        timer.stop();
+        return;
+    }
+
+    timer.setInterval(timespec { .tv_sec = ES_HOLD_RELEASE_RETRY_SECONDS, .tv_nsec = 0 });
+    timer.reset();
 }
 
 bool TeamMgr::isPortStateOk(const string &alias)
@@ -347,6 +427,7 @@ void TeamMgr::doLagTask(Consumer &consumer)
             {
                 removeLag(alias);
                 m_lagList.erase(alias);
+                m_heldLags.erase(alias);
             }
         }
 
@@ -752,6 +833,13 @@ task_process_status TeamMgr::addLag(const string &alias, int min_links, bool fal
         conf << ",\"fast_rate\":true";
     }
 
+    vector<FieldValueTuple> esFvs;
+    bool hold = m_esHoldWindowOpen && m_cfgEvpnEsTable.get(alias, esFvs);
+    if (hold)
+    {
+        conf << ",\"hold\":true";
+    }
+
     conf << "}}'";
 
     SWSS_LOG_INFO("Port channel %s teamd configuration: %s",
@@ -774,6 +862,12 @@ task_process_status TeamMgr::addLag(const string &alias, int min_links, bool fal
     }
 
     SWSS_LOG_NOTICE("Start port channel %s with teamd", alias.c_str());
+
+    if (hold)
+    {
+        m_heldLags.insert(alias);
+        SWSS_LOG_NOTICE("Port channel %s is held for the EVPN MH startup delay", alias.c_str());
+    }
 
     return task_success;
 }
