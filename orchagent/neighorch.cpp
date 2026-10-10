@@ -355,6 +355,11 @@ void NeighOrch::processFDBFlushUpdate(const FdbFlushUpdate& update)
                                                       vlan.m_vr_id))
                 {
                     m_evpnMhDetoured.insert(neighborEntry.first);
+                    /* The host entry outranks the /32, and the peer can only deliver it from the default VRF. */
+                    if (vlan.m_vr_id == gVirtualRouterId)
+                    {
+                        disableNeighbor(neighborEntry.first);
+                    }
                 }
             }
         }
