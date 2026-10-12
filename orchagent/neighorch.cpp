@@ -350,16 +350,14 @@ void NeighOrch::processFDBFlushUpdate(const FdbFlushUpdate& update)
                    through the peer until the local segment recovers. Keyed on the flush rather
                    than on the MAC move, which does not fire reliably. */
                 MuxOrch *mux_orch = gDirectory.get<MuxOrch*>();
-                if (mux_orch &&
+                /* The peer decapsulates into its default VRF, so a detour cannot reach hosts in any other VRF. */
+                if (mux_orch && vlan.m_vr_id == gVirtualRouterId &&
                     mux_orch->createEvpnMhTunnelRoute(IpPrefix(neighborEntry.first.ip_address.to_string()),
                                                       vlan.m_vr_id))
                 {
                     m_evpnMhDetoured.insert(neighborEntry.first);
-                    /* The host entry outranks the /32, and the peer can only deliver it from the default VRF. */
-                    if (vlan.m_vr_id == gVirtualRouterId)
-                    {
-                        disableNeighbor(neighborEntry.first);
-                    }
+                    /* The host entry outranks the /32, so nothing detours until the neighbor is disabled. */
+                    disableNeighbor(neighborEntry.first);
                 }
             }
         }

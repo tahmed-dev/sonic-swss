@@ -718,7 +718,7 @@ namespace neighorch_test
         ASSERT_EQ(gNeighOrch->m_syncdNeighbors.count(VLAN1000_NEIGH), 1);
     }
 
-    TEST_F(NeighOrchTest, FdbFlushWithEvpnMhDetourInVrfKeepsNeighbor)
+    TEST_F(NeighOrchTest, FdbFlushInVrfSkipsEvpnMhDetour)
     {
         EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
         LearnNeighbor(VLAN_3000, TEST_IP, MAC4);
@@ -736,7 +736,7 @@ namespace neighorch_test
         EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(0);
         gNeighOrch->update(SUBJECT_TYPE_FDB_FLUSH_CHANGE, &update);
 
-        EXPECT_EQ(gNeighOrch->m_evpnMhDetoured.count(VLAN3000_NEIGH), 1u);
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetoured.count(VLAN3000_NEIGH), 0u);
         EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN3000_NEIGH));
     }
 
