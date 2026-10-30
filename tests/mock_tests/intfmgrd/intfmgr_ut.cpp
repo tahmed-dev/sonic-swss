@@ -489,4 +489,52 @@ namespace intfmgr_ut
         EXPECT_TRUE(commandWasIssued("/sbin/ip link set \"Vlan100\" up"));
     }
 
+    /*
+     * Replies to one gateway router can reach another that shares the static anycast gateway, so a SAG VLAN keeps
+     * ARP replies and NAs it did not ask for, unless grat_arp says otherwise.
+     */
+    TEST_F(IntfMgrTest, testStaticAnycastGatewayAcceptsUnsolicitedReplies)
+    {
+        gMacAddress = swss::MacAddress("00:11:22:33:44:55");
+        gSagMacAddress = swss::MacAddress("02:03:04:05:06:07");
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+
+        for (auto vlan : {"Vlan100", "Vlan200", "Vlan300"})
+        {
+            intfmgr.m_stateVlanTable.set(vlan, {{"state", "ok"}}, "SET", "");
+        }
+        intfmgr.m_statePortTable.set("Ethernet0", {{"state", "ok"}}, "SET", "");
+        intfmgr.m_cfgSagTable.set("GLOBAL", {{"gateway_mac", "02:03:04:05:06:07"}});
+
+        const std::string arp100 = "/bin/echo 2 > /proc/sys/net/ipv4/conf/Vlan100/arp_accept";
+        const std::string na100 = "/bin/echo 2 > /proc/sys/net/ipv6/conf/Vlan100/accept_untracked_na";
+        mockCallArgs.clear();
+        EXPECT_TRUE(intfmgr.doIntfGeneralTask({"Vlan100"}, {{"static_anycast_gateway", "true"}}, SET_COMMAND));
+        EXPECT_TRUE(commandWasIssued(arp100));
+        EXPECT_TRUE(commandWasIssued(na100));
+
+        /* The configured grat_arp wins over the gateway. */
+        mockCallArgs.clear();
+        EXPECT_TRUE(intfmgr.doIntfGeneralTask({"Vlan100"},
+                    {{"static_anycast_gateway", "true"}, {"grat_arp", "disabled"}}, SET_COMMAND));
+        EXPECT_TRUE(commandWasIssued("/bin/echo 0 > /proc/sys/net/ipv4/conf/Vlan100/arp_accept"));
+        EXPECT_FALSE(commandWasIssued(arp100));
+
+        mockCallArgs.clear();
+        EXPECT_TRUE(intfmgr.doIntfGeneralTask({"Vlan200"}, {{"static_anycast_gateway", "false"}}, SET_COMMAND));
+        EXPECT_TRUE(commandWasIssued("/bin/echo 0 > /proc/sys/net/ipv4/conf/Vlan200/arp_accept"));
+        EXPECT_TRUE(commandWasIssued("/bin/echo 0 > /proc/sys/net/ipv6/conf/Vlan200/accept_untracked_na"));
+
+        /* Neither field: nothing is written. */
+        mockCallArgs.clear();
+        EXPECT_TRUE(intfmgr.doIntfGeneralTask({"Vlan300"}, {{"proxy_arp", "enabled"}}, SET_COMMAND));
+        EXPECT_FALSE(commandWasIssued("arp_accept"));
+        EXPECT_FALSE(commandWasIssued("accept_untracked_na"));
+
+        /* The gateway setting is VLAN only. */
+        mockCallArgs.clear();
+        EXPECT_TRUE(intfmgr.doIntfGeneralTask({"Ethernet0"}, {{"static_anycast_gateway", "true"}}, SET_COMMAND));
+        EXPECT_FALSE(commandWasIssued("arp_accept"));
+    }
+
 }

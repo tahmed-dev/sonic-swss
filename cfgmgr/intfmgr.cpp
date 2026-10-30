@@ -1195,6 +1195,20 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
                 data.push_back(fvTuple);
             }
         }
+        else if ((sag == "true" || sag == "false") && !alias.compare(0, strlen(VLAN_PREFIX), VLAN_PREFIX))
+        {
+            /*
+             * Every router sharing a static anycast gateway answers for the same MAC and addresses, so a host's ARP
+             * reply or NA can reach one that did not ask, such as the other member of an EVPN multihoming segment.
+             * Unless that router keeps it, the host may never be learned. grat_arp, when configured, still decides.
+             */
+            string sag_grat_arp = (sag == "true") ? "enabled" : "disabled";
+            if (!setIntfGratArp(alias, sag_grat_arp))
+            {
+                SWSS_LOG_ERROR("Failed to set ARP accept to \"%s\" state for the \"%s\" interface", sag_grat_arp.c_str(), alias.c_str());
+                return false;
+            }
+        }
 
         m_appIntfTableProducer.set(alias, data);
         m_stateIntfTable.hset(alias, "vrf", vrf_name);
