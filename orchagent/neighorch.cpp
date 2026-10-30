@@ -46,12 +46,6 @@ NeighOrch::NeighOrch(DBConnector *appDb, string tableName, IntfsOrch *intfsOrch,
 
     m_fdbOrch->attach(this);
 
-    /* EVPN-MH workaround: source of the port up probe. Drop with the rest of the workaround. */
-    if (m_portsOrch)
-    {
-        m_portsOrch->attach(this);
-    }
-
     // Some UTs instantiate NeighOrch but gBfdOrch is null, it is not null in orchagent
     if (gBfdOrch)
     {
@@ -212,14 +206,6 @@ void NeighOrch::processFDBAdd(const FdbEntry &entry)
             neighborEntry.second.mac == entry.mac)
         {
             enableNeighbor(neighborEntry.first);
-            /* EVPN-MH workaround: the host is local again, so drop the tunnel detour. */
-            MuxOrch *mux_orch = gDirectory.get<MuxOrch*>();
-            if (mux_orch)
-            {
-                mux_orch->removeEvpnMhTunnelRoute(IpPrefix(neighborEntry.first.ip_address.to_string()),
-                                                  vlan.m_vr_id);
-            }
-            m_evpnMhDetoured.erase(neighborEntry.first);
         }
     }
 }
@@ -257,15 +243,6 @@ void NeighOrch::processFDBDelete(const FdbEntry &entry)
             neighborEntry.second.mac == entry.mac)
         {
             disableNeighbor(neighborEntry.first);
-            /* EVPN-MH workaround: the MAC moved behind a tunnel, so the local adjacency is
-               gone and nothing installs a replacement. Reach the host via the peer instead. */
-            MuxOrch *mux_orch = gDirectory.get<MuxOrch*>();
-            if (mux_orch &&
-                mux_orch->createEvpnMhTunnelRoute(IpPrefix(neighborEntry.first.ip_address.to_string()),
-                                                  vlan.m_vr_id))
-            {
-                m_evpnMhDetoured.insert(neighborEntry.first);
-            }
         }
     }
 }
@@ -346,48 +323,10 @@ void NeighOrch::processFDBFlushUpdate(const FdbFlushUpdate& update)
                 neighborEntry.second.mac == entry.mac)
             {
                 resolveNeighborEntry(neighborEntry.first, neighborEntry.second.mac);
-                /* EVPN-MH workaround: the port carrying this host just went down, so reach it
-                   through the peer until the local segment recovers. Keyed on the flush rather
-                   than on the MAC move, which does not fire reliably. */
-                MuxOrch *mux_orch = gDirectory.get<MuxOrch*>();
-                /* The peer decapsulates into its default VRF, so a detour cannot reach hosts in any other VRF. */
-                if (mux_orch && vlan.m_vr_id == gVirtualRouterId &&
-                    mux_orch->createEvpnMhTunnelRoute(IpPrefix(neighborEntry.first.ip_address.to_string()),
-                                                      vlan.m_vr_id))
-                {
-                    m_evpnMhDetoured.insert(neighborEntry.first);
-                    /* The host entry outranks the /32, so nothing detours until the neighbor is disabled. */
-                    disableNeighbor(neighborEntry.first);
-                }
             }
         }
     }
     return;
-}
-
-/*
- * EVPN-MH workaround. Withdrawing the detour otherwise waits for the ASIC to relearn the MAC,
- * which only happens once the host transmits. Probing on port up drives that instead of
- * leaving the host on the tunnel path. Drop with the rest of the workaround.
- */
-void NeighOrch::probeEvpnMhDetoured(const Port &port)
-{
-    if (m_evpnMhDetoured.empty())
-    {
-        return;
-    }
-
-    SWSS_LOG_NOTICE("EVPN-MH: %s up, probing %zu detoured neighbor(s)",
-                    port.m_alias.c_str(), m_evpnMhDetoured.size());
-
-    for (const auto &entry : m_evpnMhDetoured)
-    {
-        auto it = m_syncdNeighbors.find(entry);
-        if (it != m_syncdNeighbors.end())
-        {
-            resolveNeighborEntry(entry, it->second.mac);
-        }
-    }
 }
 
 void NeighOrch::update(SubjectType type, void *cntx)
@@ -401,16 +340,6 @@ void NeighOrch::update(SubjectType type, void *cntx)
         {
             FdbFlushUpdate *update = reinterpret_cast<FdbFlushUpdate *>(cntx);
             processFDBFlushUpdate(*update);
-            break;
-        }
-        /* EVPN-MH workaround. Drop with the rest of the workaround. */
-        case SUBJECT_TYPE_PORT_OPER_STATE_CHANGE:
-        {
-            PortOperStateUpdate *update = reinterpret_cast<PortOperStateUpdate *>(cntx);
-            if (update->operStatus == SAI_PORT_OPER_STATUS_UP)
-            {
-                probeEvpnMhDetoured(update->port);
-            }
             break;
         }
         case SUBJECT_TYPE_BFD_SESSION_STATE_CHANGE:

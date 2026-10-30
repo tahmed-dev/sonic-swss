@@ -132,27 +132,6 @@ namespace neighorch_test
             return fdb_entry;
         }
 
-        void ConfigureMuxPeer()
-        {
-            Table decap_tunnel_table = Table(m_app_db.get(), APP_TUNNEL_DECAP_TABLE_NAME);
-            Table decap_term_table = Table(m_app_db.get(), APP_TUNNEL_DECAP_TERM_TABLE_NAME);
-            Table peer_switch_table = Table(m_config_db.get(), CFG_PEER_SWITCH_TABLE_NAME);
-            decap_tunnel_table.set(MUX_TUNNEL, { { "dscp_mode", "uniform" },
-                                                 { "src_ip", "1.1.1.1" },
-                                                 { "ecn_mode", "copy_from_outer" },
-                                                 { "encap_ecn_mode", "standard" },
-                                                 { "ttl_mode", "pipe" },
-                                                 { "tunnel_type", "IPINIP" } });
-            decap_term_table.set(MUX_TUNNEL + decap_term_table.getTableNameSeparator() + "2.2.2.2",
-                                 { { "src_ip", "1.1.1.1" }, { "term_type", "P2P" } });
-            peer_switch_table.set(PEER_SWITCH_HOSTNAME, { { "address_ipv4", PEER_IPV4_ADDRESS } });
-            m_TunnelDecapOrch->addExistingData(&decap_tunnel_table);
-            m_TunnelDecapOrch->addExistingData(&decap_term_table);
-            static_cast<Orch *>(m_TunnelDecapOrch)->doTask();
-            m_MuxOrch->addExistingData(&peer_switch_table);
-            static_cast<Orch *>(m_MuxOrch)->doTask();
-        }
-
         void SendFdbEvent(sai_fdb_event_t type, const string &mac, const string &port_alias)
         {
             Port vlan_port;
@@ -697,61 +676,6 @@ namespace neighorch_test
         gNeighOrch->processFDBDelete(fdb_entry);
 
         // Verify neighbor state unchanged
-        EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
-    }
-
-    TEST_F(NeighOrchTest, FdbFlushWithEvpnMhDetourDisablesNeighbor)
-    {
-        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
-        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
-        ASSERT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
-        ConfigureMuxPeer();
-
-        FdbFlushUpdate update;
-        ASSERT_TRUE(gPortsOrch->getPort(ETHERNET0, update.port));
-        update.entries.push_back(Vlan1000FdbEntry(MAC1));
-        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry);
-        gNeighOrch->update(SUBJECT_TYPE_FDB_FLUSH_CHANGE, &update);
-
-        EXPECT_EQ(gNeighOrch->m_evpnMhDetoured.count(VLAN1000_NEIGH), 1u);
-        EXPECT_FALSE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
-        ASSERT_EQ(gNeighOrch->m_syncdNeighbors.count(VLAN1000_NEIGH), 1);
-    }
-
-    TEST_F(NeighOrchTest, FdbFlushInVrfSkipsEvpnMhDetour)
-    {
-        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
-        LearnNeighbor(VLAN_3000, TEST_IP, MAC4);
-        ConfigureMuxPeer();
-
-        Port vlan_port;
-        ASSERT_TRUE(gPortsOrch->getPort(VLAN_3000, vlan_port));
-        FdbEntry fdb_entry;
-        fdb_entry.mac = MacAddress(MAC4);
-        fdb_entry.bv_id = vlan_port.m_vlan_info.vlan_oid;
-        fdb_entry.port_name = ETHERNET8;
-        FdbFlushUpdate update;
-        ASSERT_TRUE(gPortsOrch->getPort(ETHERNET8, update.port));
-        update.entries.push_back(fdb_entry);
-        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(0);
-        gNeighOrch->update(SUBJECT_TYPE_FDB_FLUSH_CHANGE, &update);
-
-        EXPECT_EQ(gNeighOrch->m_evpnMhDetoured.count(VLAN3000_NEIGH), 0u);
-        EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN3000_NEIGH));
-    }
-
-    TEST_F(NeighOrchTest, FdbFlushWithoutEvpnMhDetourKeepsNeighbor)
-    {
-        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
-        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
-
-        FdbFlushUpdate update;
-        ASSERT_TRUE(gPortsOrch->getPort(ETHERNET0, update.port));
-        update.entries.push_back(Vlan1000FdbEntry(MAC1));
-        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(0);
-        gNeighOrch->update(SUBJECT_TYPE_FDB_FLUSH_CHANGE, &update);
-
-        EXPECT_EQ(gNeighOrch->m_evpnMhDetoured.count(VLAN1000_NEIGH), 0u);
         EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
     }
 
