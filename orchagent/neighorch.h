@@ -158,6 +158,21 @@ private:
     /* Existing neighbors re-resolved by processFDBResolve(), awaiting a kernel update */
     std::set<NeighborEntry> m_neighborToRefresh;
 
+    /* EVPN-MH workaround: a host whose port is down, reached through the ES peer over VXLAN */
+    struct EvpnMhDetour
+    {
+        string port;
+        sai_object_id_t vr_id;
+        NextHopKey nexthop;
+        string tunnel;
+        bool tunnel_user;
+    };
+    std::map<NeighborEntry, EvpnMhDetour> m_evpnMhDetours;
+    /* Set while a detour starts or ends: re-enabling a neighbor then re-enters addNeighbor,
+       which must not start another detour meanwhile. */
+    bool m_evpnMhDetourBusy = false;
+    unique_ptr<DBConnector> m_cfgDb;
+
     EntityBulker<sai_neighbor_api_t> gNeighBulker;
     ObjectBulker<sai_next_hop_api_t> gNextHopBulker;
 
@@ -176,6 +191,13 @@ private:
                                     sai_object_id_t next_hop_id, bool is_active);
     bool removePrefixRouteForNeighbor(const IpAddress& ip_address, sai_object_id_t vrf_id);
     void processFDBFlushUpdate(const FdbFlushUpdate &);
+
+    bool getEvpnMhPeer(IpAddress &vtep, MacAddress &router_mac, string &nh_mode);
+    void releaseEvpnMhNextHop(const EvpnMhDetour &);
+    bool startEvpnMhDetour(const NeighborEntry &, const Port &vlan, const string &port);
+    void endEvpnMhDetour(const NeighborEntry &);
+    void endEvpnMhDetoursOnPort(const string &port, const string &vlan = "");
+    bool holdForEvpnMhDetour(const NeighborEntry &, const Port &vlan, const MacAddress &);
 
     void doTask(Consumer &consumer);
     void doVoqSystemNeighTask(Consumer &consumer);

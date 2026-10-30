@@ -13,6 +13,7 @@
 #include "mock_orch_test.h"
 #include "mock_table.h"
 #include "subscriberstatetable.h"
+#include "swssnet.h"
 
 EXTERN_MOCK_FNS
 
@@ -25,9 +26,12 @@ namespace neighorch_test
 {
     DEFINE_SAI_API_MOCK(neighbor);
     DEFINE_SAI_GENERIC_API_OBJECT_BULK_MOCK(next_hop, next_hop);
+    DEFINE_SAI_API_MOCK_SPECIFY_ENTRY_WITH_SET(route, route);
     using namespace std;
     using namespace mock_orch_test;
+    using ::testing::_;
     using ::testing::DoAll;
+    using ::testing::Invoke;
     using ::testing::Return;
     using ::testing::SetArgPointee;
     using ::testing::Throw;
@@ -38,6 +42,10 @@ namespace neighorch_test
     static const NeighborEntry VLAN2000_NEIGH = NeighborEntry(TEST_IP, VLAN_2000);
     static const NeighborEntry VLAN3000_NEIGH = NeighborEntry(TEST_IP, VLAN_3000);
     static const NeighborEntry VLAN4000_NEIGH = NeighborEntry(TEST_IP, VLAN_4000);
+    static const string PEER_VTEP = "10.1.0.33";
+    static const string PEER_RMAC = "84:7c:ee:60:cf:f0";
+    static const uint32_t L3VNI = 10200;
+    static const sai_object_id_t DETOUR_NH_ID = 0x4000000000abc;
 
     struct VoqGlobalsGuard
     {
@@ -318,13 +326,125 @@ namespace neighorch_test
         {
             INIT_SAI_API_MOCK(neighbor);
             INIT_SAI_API_MOCK(next_hop);
+            INIT_SAI_API_MOCK(route);
             MockSaiApis();
         }
 
         void PreTearDown() override
         {
+            // The mock databases outlive the test.
+            Table(m_config_db.get(), "EVPN_MH_PEER").del("str-8122x-02");
+            Table(m_app_db.get(), APP_VXLAN_EVPN_NVO_TABLE_NAME).del("nvo");
+            Table(m_app_db.get(), APP_VXLAN_TUNNEL_TABLE_NAME).del("vtep");
             RestoreSaiApis();
+            DEINIT_SAI_API_MOCK(route);
             DEINIT_SAI_API_MOCK(next_hop);
+        }
+
+        unique_ptr<EvpnNvoOrch> m_evpnNvoOrch;
+
+        static NextHopKey DetourNextHop()
+        {
+            // RouteOrch's key for an EVPN route via the L3VNI's VLAN interface.
+            return NextHopKey(IpAddress(PEER_VTEP), "vniVlan200", MacAddress(PEER_RMAC), L3VNI, true);
+        }
+
+        /* EVPN VTEP, the default VRF's L3VNI, the peer and, unless told otherwise, the VXLAN next
+           hop to the peer, held by an EVPN route as RouteOrch would. */
+        void ConfigureEvpnMhDetour(bool with_peer = true, bool with_nexthop = true)
+        {
+            Table tunnel_table(m_app_db.get(), APP_VXLAN_TUNNEL_TABLE_NAME);
+            tunnel_table.set("vtep", { { "src_ip", "10.1.0.32" } });
+            m_VxlanTunnelOrch->addExistingData(&tunnel_table);
+            static_cast<Orch *>(m_VxlanTunnelOrch)->doTask();
+
+            m_evpnNvoOrch = make_unique<EvpnNvoOrch>(m_app_db.get(), APP_VXLAN_EVPN_NVO_TABLE_NAME);
+            gDirectory.set(m_evpnNvoOrch.get());
+            Table nvo_table(m_app_db.get(), APP_VXLAN_EVPN_NVO_TABLE_NAME);
+            nvo_table.set("nvo", { { "source_vtep", "vtep" } });
+            m_evpnNvoOrch->addExistingData(&nvo_table);
+            static_cast<Orch *>(m_evpnNvoOrch.get())->doTask();
+            ASSERT_NE(m_evpnNvoOrch->getEVPNVtep(), nullptr);
+
+            gVrfOrch->vrf_vni_map_table_["default"] = L3VNI;
+            gVrfOrch->l3vni_table_[L3VNI] = { 200, true };
+
+            if (with_peer)
+            {
+                Table peer_table(m_config_db.get(), "EVPN_MH_PEER");
+                peer_table.set("str-8122x-02", { { "vtep_ip", PEER_VTEP }, { "router_mac", PEER_RMAC } });
+            }
+            if (with_nexthop)
+            {
+                gNeighOrch->m_syncdNextHops[DetourNextHop()] = { DETOUR_NH_ID, 1, 0 };
+            }
+        }
+
+        /* As for a LAG: PortsOrch notifies with the new state and records it afterwards. */
+        void PortDown(const string &alias, const string &vlan, const string &mac)
+        {
+            Port vlan_port;
+            ASSERT_TRUE(gPortsOrch->getPort(vlan, vlan_port));
+            FdbFlushUpdate update;
+            ASSERT_TRUE(gPortsOrch->getPort(alias, update.port));
+            update.port.m_oper_status = SAI_PORT_OPER_STATUS_DOWN;
+            FdbEntry entry;
+            entry.mac = MacAddress(mac);
+            entry.bv_id = vlan_port.m_vlan_info.vlan_oid;
+            entry.port_name = alias;
+            update.entries.push_back(entry);
+            gNeighOrch->update(SUBJECT_TYPE_FDB_FLUSH_CHANGE, &update);
+            gPortsOrch->m_portList[alias].m_oper_status = SAI_PORT_OPER_STATUS_DOWN;
+        }
+
+        void PortUp(const string &alias)
+        {
+            PortOperStateUpdate update;
+            ASSERT_TRUE(gPortsOrch->getPort(alias, update.port));
+            update.port.m_oper_status = SAI_PORT_OPER_STATUS_UP;
+            update.operStatus = SAI_PORT_OPER_STATUS_UP;
+            gNeighOrch->update(SUBJECT_TYPE_PORT_OPER_STATE_CHANGE, &update);
+            gPortsOrch->m_portList[alias].m_oper_status = SAI_PORT_OPER_STATUS_UP;
+        }
+
+        struct DetourRoute
+        {
+            sai_object_id_t vr_id = SAI_NULL_OBJECT_ID;
+            sai_ip_prefix_t prefix = {};
+            sai_object_id_t nh_id = SAI_NULL_OBJECT_ID;
+        };
+
+        void ExpectDetourRouteAdd(DetourRoute &route)
+        {
+            EXPECT_CALL(*mock_sai_route_api, create_route_entry(_, _, _))
+                .WillOnce(Invoke([&route](const sai_route_entry_t *entry, uint32_t count, const sai_attribute_t *attrs) {
+                    route.vr_id = entry->vr_id;
+                    route.prefix = entry->destination;
+                    for (uint32_t i = 0; i < count; i++)
+                    {
+                        if (attrs[i].id == SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID)
+                        {
+                            route.nh_id = attrs[i].value.oid;
+                        }
+                    }
+                    return SAI_STATUS_SUCCESS;
+                }));
+        }
+
+        static bool IsHostRoute(const sai_ip_prefix_t &prefix, const string &ip)
+        {
+            sai_ip_prefix_t expected = {};
+            copy(expected, IpPrefix(ip));
+            if (prefix.addr_family != expected.addr_family)
+            {
+                return false;
+            }
+            if (expected.addr_family == SAI_IP_ADDR_FAMILY_IPV4)
+            {
+                return prefix.addr.ip4 == expected.addr.ip4 && prefix.mask.ip4 == expected.mask.ip4;
+            }
+            return memcmp(prefix.addr.ip6, expected.addr.ip6, 16) == 0 &&
+                   memcmp(prefix.mask.ip6, expected.mask.ip6, 16) == 0;
         }
     };
 
@@ -676,6 +796,220 @@ namespace neighorch_test
         gNeighOrch->processFDBDelete(fdb_entry);
 
         // Verify neighbor state unchanged
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourRoutesHostToPeerWhilePortIsDown)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ASSERT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+        ConfigureEvpnMhDetour();
+
+        DetourRoute route;
+        ExpectDetourRouteAdd(route);
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry);
+        PortDown(ETHERNET0, VLAN_1000, MAC1);
+
+        ASSERT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 1u);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+        EXPECT_EQ(route.vr_id, gVirtualRouterId);
+        EXPECT_TRUE(IsHostRoute(route.prefix, TEST_IP));
+        EXPECT_EQ(route.nh_id, DETOUR_NH_ID);
+        EXPECT_EQ(gNeighOrch->getNextHopRefCount(DetourNextHop()), 2);
+
+        // An update of the neighbor while it is detoured stays out of hardware.
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC3);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+        EXPECT_EQ(gNeighOrch->m_syncdNeighbors[VLAN1000_NEIGH].mac, MacAddress(MAC3));
+        Table(m_app_db.get(), APP_NEIGH_RESOLVE_TABLE_NAME).del(VLAN_1000 + ":" + TEST_IP);
+
+        EXPECT_CALL(*mock_sai_route_api, remove_route_entry(_)).WillOnce(Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        PortUp(ETHERNET0);
+
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 0u);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+        EXPECT_EQ(gNeighOrch->getNextHopRefCount(DetourNextHop()), 1);
+        EXPECT_TRUE(HasNeighResolveKey(VLAN_1000, TEST_IP));
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourRoutesIpv6HostButNotLinkLocal)
+    {
+        const string ip6 = "2001:db8::10";
+        const string ll = "fe80::10";
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(2);
+        LearnNeighbor(VLAN_1000, ip6, MAC1);
+        LearnNeighbor(VLAN_1000, ll, MAC1);
+        ConfigureEvpnMhDetour();
+
+        DetourRoute route;
+        ExpectDetourRouteAdd(route);
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry);
+        PortDown(ETHERNET0, VLAN_1000, MAC1);
+
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.count(NeighborEntry(ip6, VLAN_1000)), 1u);
+        EXPECT_TRUE(IsHostRoute(route.prefix, ip6));
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.count(NeighborEntry(ll, VLAN_1000)), 0u);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(NeighborEntry(ll, VLAN_1000)));
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourEndsOnLocalRelearn)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ConfigureEvpnMhDetour();
+        DetourRoute route;
+        ExpectDetourRouteAdd(route);
+        PortDown(ETHERNET0, VLAN_1000, MAC1);
+        ASSERT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 1u);
+
+        // The MAC is learned again on a live port.
+        gPortsOrch->m_portList[ETHERNET0].m_oper_status = SAI_PORT_OPER_STATUS_UP;
+        EXPECT_CALL(*mock_sai_route_api, remove_route_entry(_)).WillOnce(Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        gNeighOrch->processFDBAdd(Vlan1000FdbEntry(MAC1));
+
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 0u);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourRouteFailureRestoresNeighborOnce)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ConfigureEvpnMhDetour();
+
+        EXPECT_CALL(*mock_sai_route_api, create_route_entry(_, _, _)).WillOnce(Return(SAI_STATUS_FAILURE));
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry);
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        PortDown(ETHERNET0, VLAN_1000, MAC1);
+
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.size(), 0u);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+        EXPECT_EQ(gNeighOrch->getNextHopRefCount(DetourNextHop()), 1);
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourOutlivesNeighborUntilPortUp)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ConfigureEvpnMhDetour();
+        DetourRoute route;
+        ExpectDetourRouteAdd(route);
+        PortDown(ETHERNET0, VLAN_1000, MAC1);
+
+        // The kernel gives up on the host here; the peer still delivers to it.
+        EXPECT_CALL(*mock_sai_route_api, remove_route_entry(_)).Times(0);
+        DeleteNeighbor(VLAN_1000, TEST_IP);
+        EXPECT_EQ(gNeighOrch->m_syncdNeighbors.count(VLAN1000_NEIGH), 0u);
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 1u);
+
+        EXPECT_CALL(*mock_sai_route_api, remove_route_entry(_)).WillOnce(Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        PortUp(ETHERNET0);
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 0u);
+        EXPECT_EQ(gNeighOrch->getNextHopRefCount(DetourNextHop()), 1);
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourStartsForNeighborAddedOnDownPort)
+    {
+        ConfigureEvpnMhDetour();
+        gPortsOrch->m_portList[ETHERNET0].m_oper_status = SAI_PORT_OPER_STATUS_DOWN;
+
+        DetourRoute route;
+        ExpectDetourRouteAdd(route);
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+
+        ASSERT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 1u);
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours[VLAN1000_NEIGH].port, ETHERNET0);
+        EXPECT_EQ(gNeighOrch->m_syncdNeighbors.count(VLAN1000_NEIGH), 1u);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+        EXPECT_TRUE(IsHostRoute(route.prefix, TEST_IP));
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourEndsWhenPortLeavesVlan)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ConfigureEvpnMhDetour();
+        DetourRoute route;
+        ExpectDetourRouteAdd(route);
+        PortDown(ETHERNET0, VLAN_1000, MAC1);
+        ASSERT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 1u);
+
+        VlanMemberUpdate update;
+        ASSERT_TRUE(gPortsOrch->getPort(VLAN_1000, update.vlan));
+        ASSERT_TRUE(gPortsOrch->getPort(ETHERNET0, update.member));
+        update.add = false;
+        EXPECT_CALL(*mock_sai_route_api, remove_route_entry(_)).WillOnce(Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        gNeighOrch->update(SUBJECT_TYPE_VLAN_MEMBER_CHANGE, &update);
+
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.size(), 0u);
+        EXPECT_EQ(gNeighOrch->getNextHopRefCount(DetourNextHop()), 1);
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourNeedsPeer)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ConfigureEvpnMhDetour(false);
+
+        EXPECT_CALL(*mock_sai_route_api, create_route_entry(_, _, _)).Times(0);
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(0);
+        PortDown(ETHERNET0, VLAN_1000, MAC1);
+
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.size(), 0u);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourNeedsActiveVtepToCreateNextHop)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ConfigureEvpnMhDetour(true, false);
+        ASSERT_FALSE(m_evpnNvoOrch->getEVPNVtep()->isActive());
+
+        EXPECT_CALL(*mock_sai_route_api, create_route_entry(_, _, _)).Times(0);
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(0);
+        PortDown(ETHERNET0, VLAN_1000, MAC1);
+
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.size(), 0u);
+        EXPECT_FALSE(gNeighOrch->hasNextHop(DetourNextHop()));
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourSkipsVrfWithoutL3Vni)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_3000, TEST_IP, MAC4);
+        ConfigureEvpnMhDetour();
+
+        EXPECT_CALL(*mock_sai_route_api, create_route_entry(_, _, _)).Times(0);
+        PortDown(ETHERNET8, VLAN_3000, MAC4);
+
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.size(), 0u);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN3000_NEIGH));
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourNotOnFlushWithPortUp)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ConfigureEvpnMhDetour();
+
+        // A VLAN member removal flushes too, with the port still up.
+        FdbFlushUpdate update;
+        ASSERT_TRUE(gPortsOrch->getPort(ETHERNET0, update.port));
+        update.port.m_oper_status = SAI_PORT_OPER_STATUS_UP;
+        update.entries.push_back(Vlan1000FdbEntry(MAC1));
+        EXPECT_CALL(*mock_sai_route_api, create_route_entry(_, _, _)).Times(0);
+        gNeighOrch->update(SUBJECT_TYPE_FDB_FLUSH_CHANGE, &update);
+
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.size(), 0u);
         EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
     }
 
