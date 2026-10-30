@@ -62,7 +62,7 @@ struct NlMsgDeleter
 
 using NlMsgPtr = std::unique_ptr<struct nl_msg, NlMsgDeleter>;
 
-RtnlNeighPtr createNeighbor(int family, const std::string& ip, int state)
+RtnlNeighPtr createNeighbor(int family, const std::string& ip, int state, unsigned char flags = 0)
 {
     NlMsgPtr msg(nlmsg_alloc());
     if (!msg)
@@ -82,6 +82,7 @@ RtnlNeighPtr createNeighbor(int family, const std::string& ip, int state)
     nd->ndm_family = static_cast<unsigned char>(family);
     nd->ndm_ifindex = static_cast<int>(if_nametoindex("lo"));
     nd->ndm_state = static_cast<unsigned short>(state);
+    nd->ndm_flags = flags;
     nd->ndm_type = RTN_UNICAST;
 
     size_t addressLength = family == AF_INET ? sizeof(struct in_addr) : sizeof(struct in6_addr);
@@ -165,6 +166,20 @@ class NeighSyncTest : public ::testing::Test
         }
 
         return false;
+    }
+
+    bool neighborExists(const std::string& ip)
+    {
+        Table neighborTable(m_appDb.get(), APP_NEIGH_TABLE_NAME);
+        std::vector<FieldValueTuple> values;
+        return neighborTable.get(mockInterfaceName + ":" + ip, values);
+    }
+
+    void sendNeighbor(int type, int family, const std::string& ip, int state, unsigned char flags)
+    {
+        auto neigh = createNeighbor(family, ip, state, flags);
+        ASSERT_NE(neigh, nullptr);
+        m_sync->onMsg(type, reinterpret_cast<struct nl_object *>(neigh.get()));
     }
 
     std::shared_ptr<DBConnector> m_appDb;
@@ -339,6 +354,54 @@ TEST_F(NeighSyncTest, RemovesStaleFailedNeighborOnNonVlanInterface)
     m_sync->onMsg(RTM_NEWNEIGH, reinterpret_cast<struct nl_object *>(neigh.get()));
 
     EXPECT_FALSE(failedNeighborExists("2001:db8:3::1"));
+}
+
+TEST_F(NeighSyncTest, EvpnProgramsExternallyLearnedNoarpNeighbor)
+{
+    m_sync->m_isEvpnNvoExist = true;
+    sendNeighbor(RTM_NEWNEIGH, AF_INET, "192.168.0.12", NUD_NOARP, NTF_EXT_LEARNED);
+
+    EXPECT_TRUE(neighborExists("192.168.0.12"));
+}
+
+/*
+ * An unrelated admin update, such as a resolve request, can clear NTF_EXT_LEARNED from a
+ * neighbor zebra installed. That says nothing about where the neighbor is, so what is
+ * programmed must stay.
+ */
+TEST_F(NeighSyncTest, EvpnKeepsNeighborThatLostExtLearned)
+{
+    m_sync->m_isEvpnNvoExist = true;
+    for (auto ip : {"192.168.0.12", "fc02:1000::12"})
+    {
+        int family = strchr(ip, ':') ? AF_INET6 : AF_INET;
+        sendNeighbor(RTM_NEWNEIGH, family, ip, NUD_NOARP, NTF_EXT_LEARNED);
+        ASSERT_TRUE(neighborExists(ip));
+
+        sendNeighbor(RTM_NEWNEIGH, family, ip, NUD_NOARP, 0);
+        EXPECT_TRUE(neighborExists(ip)) << ip;
+    }
+    EXPECT_EQ(testing_db::getProducerDelCount(APP_NEIGH_TABLE_NAME), 0u);
+}
+
+TEST_F(NeighSyncTest, EvpnDeletesNoarpNeighborWithoutExtLearned)
+{
+    m_sync->m_isEvpnNvoExist = true;
+    sendNeighbor(RTM_NEWNEIGH, AF_INET, "192.168.0.12", NUD_NOARP, NTF_EXT_LEARNED);
+    sendNeighbor(RTM_NEWNEIGH, AF_INET, "192.168.0.12", NUD_NOARP, 0);
+    ASSERT_TRUE(neighborExists("192.168.0.12"));
+
+    sendNeighbor(RTM_DELNEIGH, AF_INET, "192.168.0.12", NUD_NOARP, 0);
+    EXPECT_FALSE(neighborExists("192.168.0.12"));
+}
+
+TEST_F(NeighSyncTest, IgnoresNoarpNeighborWithoutExtLearnedWithoutEvpn)
+{
+    sendNeighbor(RTM_NEWNEIGH, AF_INET, "192.168.0.13", NUD_NOARP, 0);
+    EXPECT_FALSE(neighborExists("192.168.0.13"));
+
+    sendNeighbor(RTM_NEWNEIGH, AF_INET, "192.168.0.13", NUD_NOARP, NTF_EXT_LEARNED);
+    EXPECT_TRUE(neighborExists("192.168.0.13"));
 }
 
 } // namespace

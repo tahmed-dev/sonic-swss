@@ -322,20 +322,15 @@ void NeighSync::onMsg(int nlmsg_type, struct nl_object *obj)
     {
         delete_key = true;
     }
-    else if (m_isEvpnNvoExist && (state == NUD_NOARP))
+    else if (m_isEvpnNvoExist && (state == NUD_NOARP) &&
+             !(rtnl_neigh_get_flags(neigh) & NTF_EXT_LEARNED))
     {
-        /* NUD_NOARP with NTF_EXT_LEARNED means this is an EVPN-synced neighbor
-         * (e.g., from RT-2 MAC/IP via FRR zebra). Keep it — don't delete.
-         * NUD_NOARP without NTF_EXT_LEARNED means moved to remote — delete. */
-        if (!(rtnl_neigh_get_flags(neigh) & NTF_EXT_LEARNED))
-        {
-            SWSS_LOG_INFO("NUD_NOARP without NTF_EXT_LEARNED, neighbor moved to remote for %s", ipStr);
-            delete_key = true;
-        }
-        else
-        {
-            SWSS_LOG_INFO("NUD_NOARP with NTF_EXT_LEARNED (EVPN-synced), keeping neighbor for %s", ipStr);
-        }
+        /* zebra installs every NOARP neighbor with NTF_EXT_LEARNED, and NOARP with it is
+         * programmed as usual. Without it the entry was created by the kernel itself or had the
+         * flag cleared by an unrelated admin update; neither means the neighbor moved, so leave
+         * what is programmed alone. The entry's deletion still goes through above. */
+        SWSS_LOG_INFO("NOARP without NTF_EXT_LEARNED, ignoring for %s", ipStr);
+        return;
     }
 
     if (use_zero_mac)
