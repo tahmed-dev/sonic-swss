@@ -145,6 +145,71 @@ static bool send_arp_request(const std::string &alias, const IpAddress &target)
     return rc;
 }
 
+/*
+ * Read the kernel's entry for ip on ifindex. Returns false when there is none or it could not be
+ * read. Uses its own socket, as the shared one is never drained of the ACKs its requests ask for.
+ */
+static bool get_kernel_neighbor(int ifindex, const IpAddress &ip, uint16_t &state, uint8_t &flags)
+{
+    struct nl_sock *sk = nl_socket_alloc();
+    if (!sk)
+    {
+        return false;
+    }
+
+    struct nl_msg *msg = nullptr;
+    unsigned char *buf = nullptr;
+    bool found = false;
+
+    do
+    {
+        if (nl_connect(sk, NETLINK_ROUTE) < 0)
+        {
+            break;
+        }
+
+        msg = nlmsg_alloc_simple(RTM_GETNEIGH, 0);
+        if (!msg)
+        {
+            break;
+        }
+
+        struct ndmsg ndm;
+        memset(&ndm, 0, sizeof(ndm));
+        ndm.ndm_family = static_cast<unsigned char>(ip.isV4() ? AF_INET : AF_INET6);
+        ndm.ndm_ifindex = ifindex;
+
+        auto addr = ip.getIp();
+        const void *dst = ip.isV4() ? static_cast<const void *>(&addr.ip_addr.ipv4_addr)
+                                    : static_cast<const void *>(&addr.ip_addr.ipv6_addr);
+        int dst_len = static_cast<int>(ip.isV4() ? sizeof(struct in_addr) : sizeof(struct in6_addr));
+
+        if (nlmsg_append(msg, &ndm, sizeof(ndm), NLMSG_ALIGNTO) < 0 ||
+            nla_put(msg, NDA_DST, dst_len, dst) < 0 ||
+            nl_send_auto(sk, msg) < 0)
+        {
+            break;
+        }
+
+        struct sockaddr_nl peer;
+        int len = nl_recv(sk, &peer, &buf, nullptr);
+        struct nlmsghdr *hdr = reinterpret_cast<struct nlmsghdr *>(buf);
+        if (len > 0 && nlmsg_ok(hdr, len) && hdr->nlmsg_type == RTM_NEWNEIGH &&
+            nlmsg_datalen(hdr) >= static_cast<int>(sizeof(struct ndmsg)))
+        {
+            auto reply = static_cast<struct ndmsg *>(nlmsg_data(hdr));
+            state = reply->ndm_state;
+            flags = reply->ndm_flags;
+            found = true;
+        }
+    } while (0);
+
+    free(buf);
+    nlmsg_free(msg);
+    nl_socket_free(sk);
+    return found;
+}
+
 NbrMgr::NbrMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, const vector<string> &tableNames) :
         Orch(cfgDb, tableNames),
         m_statePortTable(stateDb, STATE_PORT_TABLE_NAME),
@@ -229,6 +294,26 @@ bool NbrMgr::isNeighRestoreDone()
 bool NbrMgr::setNeighbor(const string& alias, const IpAddress& ip, const MacAddress& mac)
 {
     SWSS_LOG_ENTER();
+
+    if (!mac)
+    {
+        uint16_t state = 0;
+        uint8_t flags = 0;
+
+        /*
+         * Since Linux 5.16 a resolve request (NTF_USE) is applied as an admin update: it breaks
+         * NUD_PERMANENT and clears NTF_EXT_LEARNED. The kernel never resolves a NOARP or
+         * PERMANENT entry anyway, so resolving one could only demote a static neighbor or take an
+         * externally learned one, such as a neighbor zebra installs for EVPN, from its owner.
+         */
+        if (get_kernel_neighbor(static_cast<int>(if_nametoindex(alias.c_str())), ip, state, flags) &&
+            ((state & (NUD_NOARP | NUD_PERMANENT)) || (flags & NTF_EXT_LEARNED)))
+        {
+            SWSS_LOG_INFO("Not resolving '%s' on '%s', kernel state 0x%x flags 0x%x",
+                          ip.to_string().c_str(), alias.c_str(), state, flags);
+            return true;
+        }
+    }
 
     struct nl_msg *msg = nlmsg_alloc();
     if (!msg)
