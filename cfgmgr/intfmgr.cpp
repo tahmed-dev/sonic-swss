@@ -193,6 +193,28 @@ void IntfMgr::setIntfMac(const string &alias, const string &mac_str)
     }
 }
 
+bool IntfMgr::isIntfMac(const string &alias, const string &mac_str)
+{
+    stringstream cmd;
+    string res;
+
+    cmd << "cat " << shellquote("/sys/class/net/" + alias + "/address");
+    if (swss::exec(cmd.str(), res))
+    {
+        return false;
+    }
+    res.erase(res.find_last_not_of(" \t\r\n") + 1);
+
+    try
+    {
+        return MacAddress(res) == MacAddress(mac_str);
+    }
+    catch (const std::invalid_argument &)
+    {
+        return false;
+    }
+}
+
 void IntfMgr::setIntfVrf(const string &alias, const string &vrfName)
 {
     stringstream cmd;
@@ -1094,14 +1116,21 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
                     string gwmac = "";
                     if (m_cfgSagTable.hget("GLOBAL", "gateway_mac", gwmac))
                     {
-                        // before change interface MAC, set interface down and up to regenerate IPv6 LL by MAC
+                        /*
+                         * Changing the MAC takes a down and up to regenerate the IPv6 link-local address, which also
+                         * flushes every neighbor on the VLAN. This runs again on any update of the interface's other
+                         * fields, so only do it when the MAC really changes.
+                         */
                         if (sag == "true")
                         {
                             m_sagIntfList[alias] = true;
 
-                            setIntfState(alias, false);
-                            setIntfMac(alias, gwmac);
-                            setIntfState(alias, true);
+                            if (!isIntfMac(alias, gwmac))
+                            {
+                                setIntfState(alias, false);
+                                setIntfMac(alias, gwmac);
+                                setIntfState(alias, true);
+                            }
                             // add this MAC fdb into bridge
                             setSagFdbEntry("replace", alias, gwmac);
 
@@ -1115,9 +1144,12 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
                             // del the sag MAC fdb from bridge
                             setSagFdbEntry("del", alias, gSagMacAddress.to_string());
 
-                            setIntfState(alias, false);
-                            setIntfMac(alias, gMacAddress.to_string());
-                            setIntfState(alias, true);
+                            if (!isIntfMac(alias, gMacAddress.to_string()))
+                            {
+                                setIntfState(alias, false);
+                                setIntfMac(alias, gMacAddress.to_string());
+                                setIntfState(alias, true);
+                            }
 
                             FieldValueTuple fvTuple("mac_addr", MacAddress().to_string());
                             data.push_back(fvTuple);

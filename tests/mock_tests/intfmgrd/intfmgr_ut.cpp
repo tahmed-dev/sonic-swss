@@ -17,6 +17,7 @@ extern swss::MacAddress gSagMacAddress;
 
 bool Ethernet0IPv6Set = false;
 bool FailBridgeFdbCommand = false;
+std::map<std::string, std::string> mockIntfMac;
 
 int cb(const std::string &cmd, std::string &stdout){
     mockCallArgs.push_back(cmd);
@@ -33,6 +34,17 @@ int cb(const std::string &cmd, std::string &stdout){
     }
     else if (cmd.find("bridge fdb") == 0) {
         return FailBridgeFdbCommand ? 1 : 0;
+    }
+    else if (cmd.find("cat \"/sys/class/net/") == 0) {
+        for (const auto &intf : mockIntfMac)
+        {
+            if (cmd == "cat \"/sys/class/net/" + intf.first + "/address\"")
+            {
+                stdout = intf.second + "\n";
+                return 0;
+            }
+        }
+        return 1;
     }
     else {
         return 0;
@@ -71,6 +83,7 @@ namespace intfmgr_ut
             mockCallArgs.clear();
             callback = cb;
             FailBridgeFdbCommand = false;
+            mockIntfMac.clear();
         }
     };
 
@@ -428,6 +441,52 @@ namespace intfmgr_ut
         mockCallArgs.clear();
         EXPECT_TRUE(intfmgr.doIntfGeneralTask({"Vlan200"}, {{"static_anycast_gateway", "invalid"}}, SET_COMMAND));
         EXPECT_FALSE(commandWasIssued("bridge fdb"));
+    }
+
+    /*
+     * Any update of a static anycast gateway VLAN interface carries the static_anycast_gateway field again. Taking
+     * the VLAN down and up flushes every neighbor on it, so it must only happen when the MAC changes.
+     */
+    TEST_F(IntfMgrTest, testStaticAnycastGatewayUpdateKeepsVlanUp)
+    {
+        gMacAddress = swss::MacAddress("00:11:22:33:44:55");
+        gSagMacAddress = swss::MacAddress("02:03:04:05:06:07");
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+
+        intfmgr.m_stateVlanTable.set("Vlan100", {{"state", "ok"}}, "SET", "");
+        intfmgr.m_stateVlanTable.set("Vlan200", {{"state", "ok"}}, "SET", "");
+        intfmgr.m_cfgSagTable.set("GLOBAL", {{"gateway_mac", "02:03:04:05:06:07"}});
+        mockIntfMac["Vlan100"] = "02:03:04:05:06:07";
+        mockIntfMac["Vlan200"] = "00:11:22:33:44:55";
+
+        mockCallArgs.clear();
+        EXPECT_TRUE(intfmgr.doIntfGeneralTask({"Vlan100"},
+                    {{"static_anycast_gateway", "true"}, {"proxy_arp", "enabled"}}, SET_COMMAND));
+        EXPECT_FALSE(commandWasIssued("/sbin/ip link set \"Vlan100\" down"));
+        EXPECT_FALSE(commandWasIssued("Vlan100 address"));
+        EXPECT_TRUE(commandWasIssued("bridge fdb replace 02:03:04:05:06:07 dev Bridge vlan 100 permanent"));
+        EXPECT_TRUE(intfmgr.m_sagIntfList.at("Vlan100"));
+
+        swss::Table appIntfTable(m_app_db.get(), APP_INTF_TABLE_NAME);
+        std::vector<swss::FieldValueTuple> values;
+        std::string mac;
+        ASSERT_TRUE(appIntfTable.get("Vlan100", values));
+        ASSERT_TRUE(getFieldValue(values, "mac_addr", mac));
+        EXPECT_EQ(mac, "02:03:04:05:06:07");
+
+        mockCallArgs.clear();
+        EXPECT_TRUE(intfmgr.doIntfGeneralTask({"Vlan200"}, {{"static_anycast_gateway", "false"}}, SET_COMMAND));
+        EXPECT_FALSE(commandWasIssued("/sbin/ip link set \"Vlan200\" down"));
+        EXPECT_FALSE(commandWasIssued("Vlan200 address"));
+        EXPECT_TRUE(commandWasIssued("bridge fdb del 02:03:04:05:06:07 dev Bridge vlan 200 permanent"));
+
+        /* A MAC that is not the gateway's yet still takes the down and up. */
+        mockIntfMac["Vlan100"] = "00:11:22:33:44:55";
+        mockCallArgs.clear();
+        EXPECT_TRUE(intfmgr.doIntfGeneralTask({"Vlan100"}, {{"static_anycast_gateway", "true"}}, SET_COMMAND));
+        EXPECT_TRUE(commandWasIssued("/sbin/ip link set \"Vlan100\" down"));
+        EXPECT_TRUE(commandWasIssued("/sbin/ip link set Vlan100 address 02:03:04:05:06:07"));
+        EXPECT_TRUE(commandWasIssued("/sbin/ip link set \"Vlan100\" up"));
     }
 
 }
