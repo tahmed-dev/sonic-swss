@@ -197,6 +197,8 @@ private:
     bool startEvpnMhDetour(const NeighborEntry &, const Port &vlan, const string &port);
     void endEvpnMhDetour(const NeighborEntry &);
     void endEvpnMhDetoursOnPort(const string &port, const string &vlan = "");
+    bool hasEvpnMhDetoursOnPort(const string &port) const;
+    bool evpnMhPortForwards(const Port &port) const;
     bool holdForEvpnMhDetour(const NeighborEntry &, const Port &vlan, const MacAddress &);
 
     void doTask(Consumer &consumer);

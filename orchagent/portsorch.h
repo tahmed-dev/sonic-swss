@@ -104,6 +104,14 @@ struct LagMemberUpdate
     bool add;
 };
 
+/* A LAG member's collection and distribution were enabled, or disabled, in the ASIC. */
+struct LagMemberStateUpdate
+{
+    Port lag;
+    Port member;
+    bool enabled;
+};
+
 struct VlanMemberUpdate
 {
     Port vlan;
@@ -170,6 +178,8 @@ public:
     void increasePortRefCount(const string &alias);
     void decreasePortRefCount(const string &alias);
     bool getPortByBridgePortId(sai_object_id_t bridge_port_id, Port &port);
+    /* Whether a member of the LAG has collection and distribution enabled in the ASIC. */
+    bool hasEnabledLagMember(const Port &lag) const;
     void setPort(string alias, Port port);
     void getCpuPort(Port &port);
     void initHostTxReadyState(Port &port);
@@ -468,6 +478,9 @@ private:
     bool removeLagMember(Port &lag, Port &port);
     bool setCollectionOnLagMember(Port &lagMember, bool enableCollection);
     bool setDistributionOnLagMember(Port &lagMember, bool enableDistribution);
+    void setLagMemberEnabled(const Port &lag, const Port &member, bool enabled);
+    /* LAG members whose collection and distribution are enabled in the ASIC. */
+    std::set<std::string> m_enabledLagMembers;
 
     sai_status_t removePort(sai_object_id_t port_id);
     bool initExistingPort(const PortConfig &port);

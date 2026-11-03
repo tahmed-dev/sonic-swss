@@ -46,6 +46,7 @@ namespace neighorch_test
     static const string PEER_RMAC = "84:7c:ee:60:cf:f0";
     static const uint32_t L3VNI = 10200;
     static const sai_object_id_t DETOUR_NH_ID = 0x4000000000abc;
+    static const string PORTCHANNEL1 = "PortChannel1";
 
     struct VoqGlobalsGuard
     {
@@ -405,6 +406,24 @@ namespace neighorch_test
             update.operStatus = SAI_PORT_OPER_STATUS_UP;
             gNeighOrch->update(SUBJECT_TYPE_PORT_OPER_STATE_CHANGE, &update);
             gPortsOrch->m_portList[alias].m_oper_status = SAI_PORT_OPER_STATUS_UP;
+        }
+
+        /* A server's PortChannel as NeighOrch reads it: up, with one member that is not enabled. */
+        void AddLag(const string &alias, const string &member)
+        {
+            Port lag(alias, Port::LAG);
+            lag.m_oper_status = SAI_PORT_OPER_STATUS_UP;
+            lag.m_members.insert(member);
+            gPortsOrch->m_portList[alias] = lag;
+        }
+
+        /* As teamsyncd's LAG_MEMBER_TABLE status "enabled" does once PortsOrch has set the member. */
+        void EnableLagMember(const string &lag_alias, const string &member)
+        {
+            Port lag, port;
+            ASSERT_TRUE(gPortsOrch->getPort(lag_alias, lag));
+            ASSERT_TRUE(gPortsOrch->getPort(member, port));
+            gPortsOrch->setLagMemberEnabled(lag, port, true);
         }
 
         struct DetourRoute
@@ -1010,6 +1029,134 @@ namespace neighorch_test
         gNeighOrch->update(SUBJECT_TYPE_FDB_FLUSH_CHANGE, &update);
 
         EXPECT_EQ(gNeighOrch->m_evpnMhDetours.size(), 0u);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourOnLagWaitsForAnEnabledMember)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ConfigureEvpnMhDetour();
+        AddLag(PORTCHANNEL1, ETHERNET4);
+        DetourRoute route;
+        ExpectDetourRouteAdd(route);
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry);
+        PortDown(PORTCHANNEL1, VLAN_1000, MAC1);
+        ASSERT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 1u);
+
+        // The LAG is up before teamsyncd enables its member, and drops what it is given until then.
+        EXPECT_CALL(*mock_sai_route_api, remove_route_entry(_)).Times(0);
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        PortUp(PORTCHANNEL1);
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 1u);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+
+        EXPECT_CALL(*mock_sai_route_api, remove_route_entry(_)).WillOnce(Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        EnableLagMember(PORTCHANNEL1, ETHERNET4);
+
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 0u);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+        EXPECT_EQ(gNeighOrch->getNextHopRefCount(DetourNextHop()), 1);
+        EXPECT_TRUE(HasNeighResolveKey(VLAN_1000, TEST_IP));
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourOnLagEndsAtUpOnceAMemberIsEnabled)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ConfigureEvpnMhDetour();
+        AddLag(PORTCHANNEL1, ETHERNET4);
+        DetourRoute route;
+        ExpectDetourRouteAdd(route);
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry);
+        PortDown(PORTCHANNEL1, VLAN_1000, MAC1);
+
+        // The member is enabled while the LAG still reads down: the LAG's up ends the detour.
+        EXPECT_CALL(*mock_sai_route_api, remove_route_entry(_)).Times(0);
+        EnableLagMember(PORTCHANNEL1, ETHERNET4);
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 1u);
+
+        EXPECT_CALL(*mock_sai_route_api, remove_route_entry(_)).WillOnce(Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        PortUp(PORTCHANNEL1);
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 0u);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhPortForwardsNeedsAnEnabledLagMember)
+    {
+        AddLag(PORTCHANNEL1, ETHERNET4);
+        Port lag;
+        ASSERT_TRUE(gPortsOrch->getPort(PORTCHANNEL1, lag));
+        EXPECT_FALSE(gNeighOrch->evpnMhPortForwards(lag));
+
+        EnableLagMember(PORTCHANNEL1, ETHERNET4);
+        EXPECT_TRUE(gPortsOrch->hasEnabledLagMember(lag));
+        EXPECT_TRUE(gNeighOrch->evpnMhPortForwards(lag));
+        lag.m_oper_status = SAI_PORT_OPER_STATUS_DOWN;
+        EXPECT_FALSE(gNeighOrch->evpnMhPortForwards(lag));
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort(ETHERNET0, port));
+        port.m_oper_status = SAI_PORT_OPER_STATUS_UP;
+        EXPECT_TRUE(gNeighOrch->evpnMhPortForwards(port));
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourOnLagSurvivesRelearnUntilAMemberIsEnabled)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ConfigureEvpnMhDetour();
+        AddLag(PORTCHANNEL1, ETHERNET4);
+        DetourRoute route;
+        ExpectDetourRouteAdd(route);
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry);
+        PortDown(PORTCHANNEL1, VLAN_1000, MAC1);
+
+        // The LAG is up and learns the MAC again before its member is enabled.
+        EXPECT_CALL(*mock_sai_route_api, remove_route_entry(_)).Times(0);
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        PortUp(PORTCHANNEL1);
+        FdbEntry fdb_entry = Vlan1000FdbEntry(MAC1);
+        fdb_entry.port_name = PORTCHANNEL1;
+        gNeighOrch->processFDBAdd(fdb_entry);
+        ASSERT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 1u);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+
+        EXPECT_CALL(*mock_sai_route_api, remove_route_entry(_)).WillOnce(Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        EnableLagMember(PORTCHANNEL1, ETHERNET4);
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 0u);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourFollowsRelearnToLagWithoutEnabledMember)
+    {
+        const string portchannel2 = "PortChannel2";
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ConfigureEvpnMhDetour();
+        AddLag(PORTCHANNEL1, ETHERNET4);
+        AddLag(portchannel2, ETHERNET8);
+        DetourRoute route;
+        ExpectDetourRouteAdd(route);
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry);
+        PortDown(PORTCHANNEL1, VLAN_1000, MAC1);
+
+        // The host moved to another LAG, which is up but has no enabled member yet.
+        EXPECT_CALL(*mock_sai_route_api, remove_route_entry(_)).Times(0);
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        FdbEntry fdb_entry = Vlan1000FdbEntry(MAC1);
+        fdb_entry.port_name = portchannel2;
+        gNeighOrch->processFDBAdd(fdb_entry);
+        ASSERT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 1u);
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.at(VLAN1000_NEIGH).port, portchannel2);
+
+        EXPECT_CALL(*mock_sai_route_api, remove_route_entry(_)).WillOnce(Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        EnableLagMember(portchannel2, ETHERNET8);
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 0u);
         EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
     }
 

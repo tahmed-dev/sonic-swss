@@ -5423,6 +5423,100 @@ namespace portsorch_test
         ASSERT_FALSE(lagMemberCreateCalled);
     }
 
+    /* Records the LAG member state updates PortsOrch sends while it is attached. */
+    struct LagMemberStateObserver : public Observer
+    {
+        explicit LagMemberStateObserver(Subject *subject) : m_subject(subject)
+        {
+            m_subject->attach(this);
+        }
+
+        ~LagMemberStateObserver() override
+        {
+            m_subject->detach(this);
+        }
+
+        void update(SubjectType type, void *cntx) override
+        {
+            if (type == SUBJECT_TYPE_LAG_MEMBER_STATE_CHANGE)
+            {
+                updates.push_back(*static_cast<LagMemberStateUpdate *>(cntx));
+            }
+        }
+
+        Subject *m_subject;
+        vector<LagMemberStateUpdate> updates;
+    };
+
+    /*
+     * A LAG member's enabled state follows LAG_MEMBER_TABLE "status" once both collection and
+     * distribution are set, and each change is sent to the observers once.
+     */
+    TEST_F(PortsOrchTest, LagMemberEnabledStateIsRecordedAndNotified)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table lagTable = Table(m_app_db.get(), APP_LAG_TABLE_NAME);
+        Table lagMemberTable = Table(m_app_db.get(), APP_LAG_MEMBER_TABLE_NAME);
+
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { } });
+        lagTable.set("PortChannel0001", { {"admin_status", "up"}, {"mtu", "9100"} });
+        const string member = ports.begin()->first;
+        const string key = string("PortChannel0001") + lagMemberTable.getTableNameSeparator() + member;
+        lagMemberTable.set(key, { {"status", "disabled"} });
+
+        LagMemberStateObserver observer(gPortsOrch);
+        gPortsOrch->addExistingData(&portTable);
+        gPortsOrch->addExistingData(&lagTable);
+        gPortsOrch->addExistingData(&lagMemberTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        Port lag;
+        ASSERT_TRUE(gPortsOrch->getPort("PortChannel0001", lag));
+        ASSERT_EQ(lag.m_members.count(member), 1u);
+        EXPECT_FALSE(gPortsOrch->hasEnabledLagMember(lag));
+        EXPECT_TRUE(observer.updates.empty());
+
+        auto setStatus = [&](const string &status) {
+            lagMemberTable.set(key, { {"status", status} });
+            gPortsOrch->addExistingData(&lagMemberTable);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+        };
+
+        setStatus("enabled");
+        EXPECT_TRUE(gPortsOrch->hasEnabledLagMember(lag));
+        ASSERT_EQ(observer.updates.size(), 1u);
+        EXPECT_EQ(observer.updates[0].lag.m_alias, "PortChannel0001");
+        EXPECT_EQ(observer.updates[0].member.m_alias, member);
+        EXPECT_TRUE(observer.updates[0].enabled);
+
+        // The same status again changes nothing.
+        setStatus("enabled");
+        EXPECT_EQ(observer.updates.size(), 1u);
+
+        setStatus("disabled");
+        EXPECT_FALSE(gPortsOrch->hasEnabledLagMember(lag));
+        ASSERT_EQ(observer.updates.size(), 2u);
+        EXPECT_FALSE(observer.updates[1].enabled);
+
+        // An enabled member that leaves the LAG is no longer enabled.
+        setStatus("enabled");
+        ASSERT_EQ(observer.updates.size(), 3u);
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({ key, DEL_COMMAND, {} });
+        auto consumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_LAG_MEMBER_TABLE_NAME));
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        EXPECT_EQ(gPortsOrch->m_enabledLagMembers.count(member), 0u);
+        ASSERT_EQ(observer.updates.size(), 4u);
+        EXPECT_FALSE(observer.updates[3].enabled);
+    }
+
     /*
     * The scope of this test is a negative test which verify that:
     * if port operational status is up but operational speed is 0, the port speed should not be

@@ -48,7 +48,8 @@ NeighOrch::NeighOrch(DBConnector *appDb, string tableName, IntfsOrch *intfsOrch,
 
     m_fdbOrch->attach(this);
 
-    /* EVPN-MH workaround: port up ends the detours of the hosts behind it. */
+    /* EVPN-MH workaround: a port that is up again, or a LAG member enabled, ends the detours of
+       the hosts behind it. */
     if (m_portsOrch)
     {
         m_portsOrch->attach(this);
@@ -217,9 +218,18 @@ void NeighOrch::processFDBAdd(const FdbEntry &entry)
         if (neighborEntry.first.alias == vlan.m_alias &&
             neighborEntry.second.mac == entry.mac)
         {
-            /* EVPN-MH workaround: learned locally again, so stop sending it to the peer. */
-            if (m_evpnMhDetours.count(neighborEntry.first))
+            /* EVPN-MH workaround: learned locally again, so stop sending it to the peer. A LAG
+               member learns before it is enabled (seen on Cisco 8000), so on a port that does
+               not forward yet the detour stays, following the MAC, until a member is. */
+            auto detour = m_evpnMhDetours.find(neighborEntry.first);
+            if (detour != m_evpnMhDetours.end())
             {
+                Port port;
+                if (m_portsOrch->getPort(entry.port_name, port) && !evpnMhPortForwards(port))
+                {
+                    detour->second.port = port.m_alias;
+                    continue;
+                }
                 endEvpnMhDetour(neighborEntry.first);
                 continue;
             }
@@ -639,8 +649,29 @@ void NeighOrch::endEvpnMhDetoursOnPort(const string &port, const string &vlan)
     }
 }
 
+bool NeighOrch::hasEvpnMhDetoursOnPort(const string &port) const
+{
+    for (const auto &detour : m_evpnMhDetours)
+    {
+        if (detour.second.port == port)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/* Whether a port delivers what it is given: it is up and, for a LAG, a member is enabled in
+   the ASIC. teamsyncd can report a LAG up more than a second before it enables a member. */
+bool NeighOrch::evpnMhPortForwards(const Port &port) const
+{
+    return port.m_oper_status != SAI_PORT_OPER_STATUS_DOWN &&
+           (port.m_type != Port::LAG || !m_portsOrch || m_portsOrch->hasEnabledLagMember(port));
+}
+
 /* Whether an added neighbor must stay out of hardware: it is detoured already, or its MAC is
-   on a port that is down, in which case this starts its detour. */
+   on a port that does not forward, in which case this starts its detour. */
 bool NeighOrch::holdForEvpnMhDetour(const NeighborEntry &neighborEntry, const Port &vlan, const MacAddress &mac)
 {
     if (m_evpnMhDetours.count(neighborEntry))
@@ -650,7 +681,7 @@ bool NeighOrch::holdForEvpnMhDetour(const NeighborEntry &neighborEntry, const Po
 
     Port port;
     if (m_evpnMhDetourBusy || !m_fdbOrch || !m_fdbOrch->getPort(mac, vlan.m_vlan_info.vlan_id, port) ||
-        port.m_oper_status != SAI_PORT_OPER_STATUS_DOWN)
+        evpnMhPortForwards(port))
     {
         return false;
     }
@@ -680,9 +711,34 @@ void NeighOrch::update(SubjectType type, void *cntx)
         case SUBJECT_TYPE_PORT_OPER_STATE_CHANGE:
         {
             PortOperStateUpdate *update = reinterpret_cast<PortOperStateUpdate *>(cntx);
-            if (update->operStatus == SAI_PORT_OPER_STATUS_UP)
+            if (update->operStatus != SAI_PORT_OPER_STATUS_UP)
             {
-                endEvpnMhDetoursOnPort(update->port.m_alias);
+                break;
+            }
+            /* A LAG can come up before its member is enabled in the ASIC, and drops what it is
+               given until then: its detours end when a member is enabled. */
+            if (update->port.m_type == Port::LAG && !m_portsOrch->hasEnabledLagMember(update->port))
+            {
+                if (hasEvpnMhDetoursOnPort(update->port.m_alias))
+                {
+                    SWSS_LOG_NOTICE("EVPN-MH: %s is up with no enabled member, its detours stay until one is",
+                                    update->port.m_alias.c_str());
+                }
+                break;
+            }
+            endEvpnMhDetoursOnPort(update->port.m_alias);
+            break;
+        }
+        case SUBJECT_TYPE_LAG_MEMBER_STATE_CHANGE:
+        {
+            /* A member enabled on a LAG that is up ends the LAG's detours; on a LAG that is still
+               down, the LAG's own up does. */
+            LagMemberStateUpdate *update = static_cast<LagMemberStateUpdate *>(cntx);
+            Port lag;
+            if (update->enabled && hasEvpnMhDetoursOnPort(update->lag.m_alias) &&
+                m_portsOrch->getPort(update->lag.m_alias, lag) && lag.m_oper_status == SAI_PORT_OPER_STATUS_UP)
+            {
+                endEvpnMhDetoursOnPort(lag.m_alias);
             }
             break;
         }

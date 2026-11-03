@@ -6559,6 +6559,7 @@ void PortsOrch::doLagMemberTask(Consumer &consumer)
                 if (setCollectionOnLagMember(port, true) &&
                     setDistributionOnLagMember(port, true))
                 {
+                    setLagMemberEnabled(lag, port, true);
                     it = consumer.m_toSync.erase(it);
                 }
                 else
@@ -6576,6 +6577,7 @@ void PortsOrch::doLagMemberTask(Consumer &consumer)
                 if (setDistributionOnLagMember(port, false) &&
                     setCollectionOnLagMember(port, false))
                 {
+                    setLagMemberEnabled(lag, port, false);
                     it = consumer.m_toSync.erase(it);
                 }
                 else
@@ -8554,6 +8556,7 @@ bool PortsOrch::removeLagMember(Port &lag, Port &port)
     m_portList[port.m_alias] = port;
     lag.m_members.erase(port.m_alias);
     m_portList[lag.m_alias] = lag;
+    setLagMemberEnabled(lag, port, false);
 
     if ((lag.m_bridge_port_id > 0)||(!lag.m_child_ports.empty()))
     {
@@ -8668,6 +8671,33 @@ bool PortsOrch::setDistributionOnLagMember(Port &lagMember, bool enableDistribut
         lagMember.m_alias.c_str());
 
     return true;
+}
+
+/* Records a member's enabled state and tells the observers when it changes. */
+void PortsOrch::setLagMemberEnabled(const Port &lag, const Port &member, bool enabled)
+{
+    bool changed = enabled ? m_enabledLagMembers.insert(member.m_alias).second
+                           : m_enabledLagMembers.erase(member.m_alias) > 0;
+    if (!changed)
+    {
+        return;
+    }
+
+    LagMemberStateUpdate update = { lag, member, enabled };
+    notify(SUBJECT_TYPE_LAG_MEMBER_STATE_CHANGE, static_cast<void *>(&update));
+}
+
+bool PortsOrch::hasEnabledLagMember(const Port &lag) const
+{
+    for (const auto &member : lag.m_members)
+    {
+        if (m_enabledLagMembers.count(member))
+        {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 bool PortsOrch::addTunnel(string tunnel_alias, sai_object_id_t tunnel_id, bool hwlearning)
