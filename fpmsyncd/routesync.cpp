@@ -177,6 +177,7 @@ RouteSync::RouteSync(RedisPipeline *pipeline) :
     m_vnet_routeTable(pipeline, APP_VNET_RT_TABLE_NAME, true),
     m_vnet_tunnelTable(pipeline, APP_VNET_RT_TUNNEL_TABLE_NAME, true),
     m_evpn_shlTable(pipeline, "EVPN_SPLIT_HORIZON_TABLE", true),
+    m_evpn_esPeerTable(pipeline, "EVPN_ES_PEER_TABLE", true),
     m_evpn_dfTable(pipeline, "EVPN_DF_TABLE", true),
     m_evpn_esBackupNhgTable(pipeline, "EVPN_ES_BACKUP_NHG_TABLE", true),
     m_warmStartHelper(pipeline, m_routeTable.get(), APP_ROUTE_TABLE_NAME, "bgp", "bgp"),
@@ -2400,6 +2401,93 @@ void RouteSync::onEvpnShlMsg(struct nlmsghdr *h, int len)
     }
 }
 
+/*
+ * The peers of a local Ethernet Segment with their router MAC, from FRR in pure-L3 multihoming:
+ * EVPN_ES_PEER_TABLE:<port> with "vteps" and "router_macs", comma-separated in the same order.
+ * The message names the port as well, as a delete can follow the port's removal. Written as it
+ * comes, warm restart or not: zebra sends the whole list each time.
+ */
+void RouteSync::onEvpnEsPeersMsg(struct nlmsghdr *h, int len)
+{
+    struct evpn_es_peers_msg *msg = (struct evpn_es_peers_msg *)NLMSG_DATA(h);
+    struct rtattr *rta = (struct rtattr *)(((char *)msg) + NLMSG_ALIGN(sizeof(*msg)));
+    int rta_len = len;
+    char if_name[IFNAMSIZ] = "";
+    char addr_str[INET6_ADDRSTRLEN];
+    string vteps, router_macs;
+
+    assert(h->nlmsg_type == RTM_FPM_ADD_EVPN_ES_PEERS || h->nlmsg_type == RTM_FPM_DEL_EVPN_ES_PEERS);
+
+    for (; RTA_OK(rta, rta_len); rta = RTA_NEXT(rta, rta_len))
+    {
+        if (rta->rta_type == FPM_EVPN_ES_PEER_IFNAME)
+        {
+            size_t name_len = strnlen((const char *)RTA_DATA(rta), RTA_PAYLOAD(rta));
+            if (name_len > 0 && name_len < IFNAMSIZ)
+            {
+                memcpy(if_name, RTA_DATA(rta), name_len);
+                if_name[name_len] = '\0';
+            }
+        }
+        else if (rta->rta_type == FPM_EVPN_ES_PEER && h->nlmsg_type == RTM_FPM_ADD_EVPN_ES_PEERS)
+        {
+            const struct fpm_evpn_es_peer *peer = (const struct fpm_evpn_es_peer *)RTA_DATA(rta);
+            if (RTA_PAYLOAD(rta) < sizeof(*peer) ||
+                (peer->family != AF_INET && peer->family != AF_INET6) ||
+                !inet_ntop(peer->family, peer->addr, addr_str, sizeof(addr_str)))
+            {
+                SWSS_LOG_WARN("EVPN_ES_PEER_TABLE: malformed peer ignored");
+                continue;
+            }
+            if (!vteps.empty())
+            {
+                vteps += ",";
+                router_macs += ",";
+            }
+            vteps += addr_str;
+            router_macs += MacAddress(peer->rmac).to_string();
+        }
+    }
+
+    if (if_name[0] == '\0' && !getIfName(msg->eepm_ifindex, if_name, IFNAMSIZ))
+    {
+        SWSS_LOG_ERROR("EVPN_ES_PEER_TABLE: no name for ifindex %d", msg->eepm_ifindex);
+        return;
+    }
+
+    if (vteps.empty())
+    {
+        SWSS_LOG_NOTICE("EVPN_ES_PEER_TABLE del %s", if_name);
+        m_evpn_esPeerTable.del(if_name);
+        return;
+    }
+
+    vector<FieldValueTuple> fvVector = {
+        { "vteps", vteps },
+        { "router_macs", router_macs },
+    };
+    SWSS_LOG_NOTICE("EVPN_ES_PEER_TABLE set %s vteps %s router_macs %s", if_name, vteps.c_str(),
+                    router_macs.c_str());
+    m_evpn_esPeerTable.set(if_name, fvVector);
+}
+
+void RouteSync::clearEvpnEsPeers()
+{
+    DBConnector db("APPL_DB", 0);
+    Table table(&db, "EVPN_ES_PEER_TABLE");
+    vector<string> keys;
+
+    table.getKeys(keys);
+    for (const auto &key : keys)
+    {
+        m_evpn_esPeerTable.del(key);
+    }
+    if (!keys.empty())
+    {
+        SWSS_LOG_NOTICE("EVPN_ES_PEER_TABLE: cleared %zu entries for zebra to send again", keys.size());
+    }
+}
+
 void RouteSync::onEvpnDfMsg(struct nlmsghdr *h, int len)
 {
     char if_name[IFNAMSIZ] = "0";
@@ -2589,6 +2677,10 @@ void RouteSync::onMsgRaw(struct nlmsghdr *h)
     case RTM_FPM_DEL_EVPN_ES_BACKUP_NHG:
         hdr_len = sizeof(struct evpn_backup_nhg_msg);
         break;
+    case RTM_FPM_ADD_EVPN_ES_PEERS:
+    case RTM_FPM_DEL_EVPN_ES_PEERS:
+        hdr_len = sizeof(struct evpn_es_peers_msg);
+        break;
     case RTM_FPM_MAC_REPLAY_END:
         /* Marker only; the generation travels in nlmsg_seq. */
         hdr_len = 0;
@@ -2647,6 +2739,10 @@ void RouteSync::onMsgRaw(struct nlmsghdr *h)
     case RTM_FPM_ADD_EVPN_ES_BACKUP_NHG:
     case RTM_FPM_DEL_EVPN_ES_BACKUP_NHG:
         onEvpnEsBackupNhgMsg(h, len);
+        return;
+    case RTM_FPM_ADD_EVPN_ES_PEERS:
+    case RTM_FPM_DEL_EVPN_ES_PEERS:
+        onEvpnEsPeersMsg(h, len);
         return;
     case RTM_NEWNEIGH:
     case RTM_DELNEIGH:

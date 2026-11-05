@@ -94,6 +94,7 @@ int main(int argc, char **argv)
 
     MacSync macsync(&pipeline, &stateDb, &cfgDb);
     sync.setMacSync(&macsync);
+    bool esPeersCleared = false;
 
     NetLink netlink;
 
@@ -196,6 +197,12 @@ int main(int argc, char **argv)
             {
                 sync.startRouteCoalescer();
                 sync.getWarmStartHelper().setState(WarmStart::WSDISABLED);
+                /* Once per cold start: zebra's replay sends the live ones again. */
+                if (!esPeersCleared)
+                {
+                    sync.clearEvpnEsPeers();
+                    esPeersCleared = true;
+                }
             }
 
             gSelectTimeout = INFINITE;

@@ -236,6 +236,9 @@ public:
         return m_isSuppressionEnabled;
     }
 
+    /* Drops every EVPN_ES_PEER_TABLE entry: on a cold start zebra sends the live ones again. */
+    void clearEvpnEsPeers();
+
     /* Helper method to set route table with warm restart support */
     void setRouteWithWarmRestart(
         FieldValueTupleWrapperBase & fvw,
@@ -311,6 +314,8 @@ private:
     ProducerStateTable  m_vnet_tunnelTable;
     /* EVPN Split Horizon Table */
     ProducerStateTable  m_evpn_shlTable;
+    /* EVPN_ES_PEER_TABLE: the peers of each local Ethernet Segment, by its port */
+    ProducerStateTable  m_evpn_esPeerTable;
     /* EVPN DF Table (Designated Forwarder) */
     ProducerStateTable  m_evpn_dfTable;
     /* EVPN ES Backup NextHopGroup Table */
@@ -364,6 +369,7 @@ private:
     /* Handle prefix route */
     void onEvpnRouteMsg(struct nlmsghdr *h, int len);
     void onEvpnShlMsg(struct nlmsghdr *h, int len);
+    void onEvpnEsPeersMsg(struct nlmsghdr *h, int len);
     void onEvpnDfMsg(struct nlmsghdr *h, int len);
     void onEvpnEsBackupNhgMsg(struct nlmsghdr *h, int len);
     void onTcFilterMsg(struct nlmsghdr *h, int len);

@@ -9,6 +9,7 @@
  * 1. Split Horizon List (SHL) - RTM_FPM_ADD_EVPN_SHL / RTM_FPM_DEL_EVPN_SHL
  * 2. Designated Forwarder (DF) - RTM_FPM_ADD_EVPN_DF / RTM_FPM_DEL_EVPN_DF
  * 3. ES Backup NextHop Group - RTM_FPM_ADD_EVPN_ES_BACKUP_NHG / RTM_FPM_DEL_EVPN_ES_BACKUP_NHG
+ * 4. ES peers (pure-L3 multihoming) - RTM_FPM_ADD_EVPN_ES_PEERS / RTM_FPM_DEL_EVPN_ES_PEERS
  */
 
 #include "redisutility.h"
@@ -846,4 +847,120 @@ TEST_F(FpmsyncdEvpnMhTest, EvpnDeletesDeferredToOwnTablesDuringWarmRestart)
         EXPECT_TRUE(kfvFieldsValues(kfv).empty()) << entry.first;
         EXPECT_EQ(testing_db::getProducerDelCount(entry.first), 0u) << entry.first;
     }
+}
+
+/* An ES peer as zebra's dplane_fpm_sonic module encodes it. */
+static fpm_evpn_es_peer makeEsPeer(int family, const char *ip, uint8_t last_mac_byte)
+{
+    fpm_evpn_es_peer peer = {};
+    const uint8_t rmac[6] = { 0x84, 0x7c, 0xee, 0x60, 0xcf, last_mac_byte };
+
+    peer.family = static_cast<uint8_t>(family);
+    memcpy(peer.rmac, rmac, sizeof(rmac));
+    inet_pton(family, ip, peer.addr);
+    return peer;
+}
+
+/**
+ * @brief RTM_FPM_ADD_EVPN_ES_PEERS: the peers of a local ES with their router MAC, by port name
+ */
+class FpmsyncdEsPeersTest : public FpmsyncdEvpnMhTest
+{
+public:
+    nlmsghdr *buildMsg(unsigned char *buffer, unsigned short type, const char *ifname,
+                       const std::vector<fpm_evpn_es_peer> &peers, int ifindex = 0)
+    {
+        fpm_msg_hdr_t *fpm_hdr = buildFpmHeader(buffer);
+        nlmsghdr *nl_hdr = addNlmsgHeader(fpm_hdr, buffer + FPM_MSG_HDR_LEN, type,
+                                          NLM_F_REQUEST, sizeof(evpn_es_peers_msg));
+        reinterpret_cast<evpn_es_peers_msg *>(NLMSG_DATA(nl_hdr))->eepm_ifindex = ifindex;
+        if (ifname)
+        {
+            addRtattr(nl_hdr, FPM_EVPN_ES_PEER_IFNAME, ifname, strlen(ifname) + 1);
+        }
+        for (const auto &peer : peers)
+        {
+            addRtattr(nl_hdr, FPM_EVPN_ES_PEER, &peer, sizeof(peer));
+        }
+        return nl_hdr;
+    }
+
+    void send(nlmsghdr *nl_hdr)
+    {
+        int len = static_cast<int>(nl_hdr->nlmsg_len - NLMSG_LENGTH(sizeof(evpn_es_peers_msg)));
+        m_routeSync->onEvpnEsPeersMsg(nl_hdr, len);
+        m_pipeline->flush();
+    }
+};
+
+TEST_F(FpmsyncdEsPeersTest, AddWritesPeersInOrder)
+{
+    unsigned char buffer[4096] = {0};
+    send(buildMsg(buffer, RTM_FPM_ADD_EVPN_ES_PEERS, "PortChannel1",
+                  { makeEsPeer(AF_INET, "10.1.0.33", 0xf0), makeEsPeer(AF_INET6, "fc00::33", 0xf1) }));
+
+    std::vector<FieldValueTuple> values;
+    ASSERT_TRUE(getTableEntry("EVPN_ES_PEER_TABLE", "PortChannel1", values));
+    EXPECT_EQ(swss::fvsGetValue(values, "vteps", true).value_or(""), "10.1.0.33,fc00::33");
+    EXPECT_EQ(swss::fvsGetValue(values, "router_macs", true).value_or(""), "84:7c:ee:60:cf:f0,84:7c:ee:60:cf:f1");
+}
+
+TEST_F(FpmsyncdEsPeersTest, DeleteNamesThePortThatIsGone)
+{
+    unsigned char buffer[4096] = {0};
+    send(buildMsg(buffer, RTM_FPM_ADD_EVPN_ES_PEERS, "PortChannel2", { makeEsPeer(AF_INET, "10.1.0.33", 0xf0) }));
+    std::vector<FieldValueTuple> values;
+    ASSERT_TRUE(getTableEntry("EVPN_ES_PEER_TABLE", "PortChannel2", values));
+
+    // No kernel interface has this ifindex any more; the name still finds the entry.
+    unsigned char del_buffer[4096] = {0};
+    send(buildMsg(del_buffer, RTM_FPM_DEL_EVPN_ES_PEERS, "PortChannel2", {}, 0x7ffffff0));
+    EXPECT_TRUE(isKeyDeleted("EVPN_ES_PEER_TABLE", "PortChannel2"));
+}
+
+TEST_F(FpmsyncdEsPeersTest, MalformedPeersAreSkipped)
+{
+    unsigned char buffer[4096] = {0};
+    fpm_evpn_es_peer bad = makeEsPeer(AF_INET, "10.1.0.34", 0xf2);
+    bad.family = 7;
+    send(buildMsg(buffer, RTM_FPM_ADD_EVPN_ES_PEERS, "PortChannel3", { bad, makeEsPeer(AF_INET, "10.1.0.33", 0xf0) }));
+
+    std::vector<FieldValueTuple> values;
+    ASSERT_TRUE(getTableEntry("EVPN_ES_PEER_TABLE", "PortChannel3", values));
+    EXPECT_EQ(swss::fvsGetValue(values, "vteps", true).value_or(""), "10.1.0.33");
+
+    // With none left the entry goes.
+    unsigned char only_bad[4096] = {0};
+    send(buildMsg(only_bad, RTM_FPM_ADD_EVPN_ES_PEERS, "PortChannel3", { bad }));
+    EXPECT_TRUE(isKeyDeleted("EVPN_ES_PEER_TABLE", "PortChannel3"));
+}
+
+TEST_F(FpmsyncdEsPeersTest, RawMessageIsDispatched)
+{
+    unsigned char buffer[4096] = {0};
+    nlmsghdr *nl_hdr = buildMsg(buffer, RTM_FPM_ADD_EVPN_ES_PEERS, "PortChannel4",
+                                { makeEsPeer(AF_INET, "10.1.0.33", 0xf0) });
+    m_routeSync->onMsgRaw(nl_hdr);
+    m_pipeline->flush();
+
+    std::vector<FieldValueTuple> values;
+    ASSERT_TRUE(getTableEntry("EVPN_ES_PEER_TABLE", "PortChannel4", values));
+    EXPECT_EQ(swss::fvsGetValue(values, "vteps", true).value_or(""), "10.1.0.33");
+
+    unsigned char del_buffer[4096] = {0};
+    m_routeSync->onMsgRaw(buildMsg(del_buffer, RTM_FPM_DEL_EVPN_ES_PEERS, "PortChannel4", {}));
+    m_pipeline->flush();
+    EXPECT_TRUE(isKeyDeleted("EVPN_ES_PEER_TABLE", "PortChannel4"));
+}
+
+TEST_F(FpmsyncdEsPeersTest, ColdStartClearsTheTable)
+{
+    unsigned char a[4096] = {0}, b[4096] = {0};
+    send(buildMsg(a, RTM_FPM_ADD_EVPN_ES_PEERS, "PortChannel5", { makeEsPeer(AF_INET, "10.1.0.33", 0xf0) }));
+    send(buildMsg(b, RTM_FPM_ADD_EVPN_ES_PEERS, "PortChannel6", { makeEsPeer(AF_INET, "10.1.0.33", 0xf0) }));
+
+    m_routeSync->clearEvpnEsPeers();
+    m_pipeline->flush();
+    EXPECT_TRUE(isKeyDeleted("EVPN_ES_PEER_TABLE", "PortChannel5"));
+    EXPECT_TRUE(isKeyDeleted("EVPN_ES_PEER_TABLE", "PortChannel6"));
 }

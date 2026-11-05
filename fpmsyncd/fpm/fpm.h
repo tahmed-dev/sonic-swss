@@ -181,7 +181,15 @@ typedef enum {
    * side may depend on its position.
    */
   RTM_FPM_MAC_REPLAY_END = 149,
-  RTM_FPM_LAST = RTM_FPM_MAC_REPLAY_END,
+  /*
+   * The peers of a local Ethernet Segment with their router MAC (pure-L3
+   * multihoming): struct evpn_es_peers_msg, the FPM_EVPN_ES_PEER_IFNAME
+   * attribute, then one FPM_EVPN_ES_PEER attribute per peer. DEL carries no
+   * peer. Pinned like the above.
+   */
+  RTM_FPM_ADD_EVPN_ES_PEERS = 150,
+  RTM_FPM_DEL_EVPN_ES_PEERS = 151,
+  RTM_FPM_LAST = RTM_FPM_DEL_EVPN_ES_PEERS,
   RTM_FPM_MAX = RTM_FPM_LAST
 } rtm_fpm_msg_types_et;
 
@@ -201,6 +209,21 @@ struct evpn_df_msg {
 struct evpn_backup_nhg_msg {
   int ebnm_ifindex;
   int ebnm_backup_nhg_id;
+};
+
+struct evpn_es_peers_msg {
+  int eepm_ifindex;
+};
+
+/* Attribute IDs for ES peers updates */
+#define FPM_EVPN_ES_PEER          1   /* struct fpm_evpn_es_peer */
+#define FPM_EVPN_ES_PEER_IFNAME   2   /* the ES's interface name, NUL-terminated */
+
+struct fpm_evpn_es_peer {
+  uint8_t family;     /* AF_INET or AF_INET6 */
+  uint8_t pad;
+  uint8_t rmac[6];
+  uint8_t addr[16];   /* VTEP IP; 4 bytes used for AF_INET */
 };
 
 /* Attribute IDs for SHL Updates */
