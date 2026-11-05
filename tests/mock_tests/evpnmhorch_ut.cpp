@@ -227,10 +227,12 @@ namespace evpnmhorch_test
             // processes bridge ports and VLAN members (matches production code order)
             TableConnector appDbDfTable(m_appl_db.get(), "EVPN_DF_TABLE");
             TableConnector confDbEvpnEsTable(m_config_db.get(), "EVPN_ETHERNET_SEGMENT");
+            TableConnector appDbEsPeerTable(m_appl_db.get(), APP_EVPN_ES_PEER_TABLE_NAME);
 
             vector<TableConnector> evpn_df_es_table_connectors = {
                 appDbDfTable,
                 confDbEvpnEsTable,
+                appDbEsPeerTable,
             };
 
             ASSERT_EQ(gEvpnMhOrch, nullptr);
@@ -1050,5 +1052,38 @@ namespace evpnmhorch_test
         ASSERT_FALSE(gEvpnMhOrch->isInterfaceDF("Ethernet1", 10));
 
         _unhook_sai_vlan_api();
+    }
+
+    TEST_F(EvpnMhOrchTest, EsPeersKeptSortedPerPort)
+    {
+        auto consumer = dynamic_cast<Consumer *>(gEvpnMhOrch->getExecutor(APP_EVPN_ES_PEER_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        auto apply = [&](const KeyOpFieldsValuesTuple &entry) {
+            consumer->addToSync({ entry });
+            static_cast<Orch *>(gEvpnMhOrch)->doTask(*consumer);
+            ASSERT_TRUE(consumer->m_toSync.empty());
+        };
+
+        apply({ "PortChannel1", SET_COMMAND,
+                { { "vteps", "10.1.0.34,10.1.0.33" }, { "router_macs", "84:7c:ee:60:cf:f1,84:7c:ee:60:cf:f0" } } });
+        const auto &peers = gEvpnMhOrch->getEsPeers("PortChannel1");
+        ASSERT_EQ(peers.size(), 2u);
+        EXPECT_EQ(peers[0].vtep, IpAddress("10.1.0.33"));
+        EXPECT_EQ(peers[0].router_mac, MacAddress("84:7c:ee:60:cf:f0"));
+        EXPECT_EQ(peers[1].vtep, IpAddress("10.1.0.34"));
+        EXPECT_EQ(peers[1].router_mac, MacAddress("84:7c:ee:60:cf:f1"));
+        EXPECT_TRUE(gEvpnMhOrch->getEsPeers("PortChannel2").empty());
+
+        /* A list that does not parse is dropped, not retried, and the last one stays. */
+        apply({ "PortChannel1", SET_COMMAND, { { "vteps", "10.1.0.33" }, { "router_macs", "" } } });
+        apply({ "PortChannel1", SET_COMMAND, { { "vteps", "10.1.0.300" }, { "router_macs", "84:7c:ee:60:cf:f0" } } });
+        EXPECT_EQ(gEvpnMhOrch->getEsPeers("PortChannel1").size(), 2u);
+
+        apply({ "PortChannel1", SET_COMMAND, { { "vteps", "fc00::33" }, { "router_macs", "84:7c:ee:60:cf:f0" } } });
+        ASSERT_EQ(gEvpnMhOrch->getEsPeers("PortChannel1").size(), 1u);
+        EXPECT_EQ(gEvpnMhOrch->getEsPeers("PortChannel1")[0].vtep, IpAddress("fc00::33"));
+
+        apply({ "PortChannel1", DEL_COMMAND, {} });
+        EXPECT_TRUE(gEvpnMhOrch->getEsPeers("PortChannel1").empty());
     }
 }

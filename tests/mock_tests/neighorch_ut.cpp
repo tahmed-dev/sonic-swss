@@ -44,8 +44,11 @@ namespace neighorch_test
     static const NeighborEntry VLAN4000_NEIGH = NeighborEntry(TEST_IP, VLAN_4000);
     static const string PEER_VTEP = "10.1.0.33";
     static const string PEER_RMAC = "84:7c:ee:60:cf:f0";
+    static const string PEER2_VTEP = "10.1.0.34";
+    static const string PEER2_RMAC = "84:7c:ee:60:cf:f1";
     static const uint32_t L3VNI = 10200;
     static const sai_object_id_t DETOUR_NH_ID = 0x4000000000abc;
+    static const sai_object_id_t DETOUR_NH2_ID = 0x4000000000abd;
     static const string PORTCHANNEL1 = "PortChannel1";
 
     struct VoqGlobalsGuard
@@ -334,7 +337,6 @@ namespace neighorch_test
         void PreTearDown() override
         {
             // The mock databases outlive the test.
-            Table(m_config_db.get(), "EVPN_MH_PEER").del("str-8122x-02");
             Table(m_app_db.get(), APP_VXLAN_EVPN_NVO_TABLE_NAME).del("nvo");
             Table(m_app_db.get(), APP_VXLAN_TUNNEL_TABLE_NAME).del("vtep");
             RestoreSaiApis();
@@ -344,14 +346,37 @@ namespace neighorch_test
 
         unique_ptr<EvpnNvoOrch> m_evpnNvoOrch;
 
-        static NextHopKey DetourNextHop()
+        static NextHopKey DetourNextHop(const string &vtep = PEER_VTEP, const string &rmac = PEER_RMAC)
         {
             // RouteOrch's key for an EVPN route via the L3VNI's VLAN interface.
-            return NextHopKey(IpAddress(PEER_VTEP), "vniVlan200", MacAddress(PEER_RMAC), L3VNI, true);
+            return NextHopKey(IpAddress(vtep), "vniVlan200", MacAddress(rmac), L3VNI, true);
         }
 
-        /* EVPN VTEP, the default VRF's L3VNI, the peer and, unless told otherwise, the VXLAN next
-           hop to the peer, held by an EVPN route as RouteOrch would. */
+        /* As fpmsyncd writes FRR's peers of the Ethernet Segment on a port, {vtep, router MAC};
+           none deletes the entry. */
+        void SetEsPeers(const string &port, const vector<pair<string, string>> &peers)
+        {
+            auto consumer = dynamic_cast<Consumer *>(gEvpnMhOrch->getExecutor(APP_EVPN_ES_PEER_TABLE_NAME));
+            ASSERT_NE(consumer, nullptr);
+            if (peers.empty())
+            {
+                consumer->addToSync({ port, DEL_COMMAND, {} });
+            }
+            else
+            {
+                string vteps, rmacs;
+                for (const auto &peer : peers)
+                {
+                    vteps += (vteps.empty() ? "" : ",") + peer.first;
+                    rmacs += (rmacs.empty() ? "" : ",") + peer.second;
+                }
+                consumer->addToSync({ port, SET_COMMAND, { { "vteps", vteps }, { "router_macs", rmacs } } });
+            }
+            static_cast<Orch *>(gEvpnMhOrch)->doTask(*consumer);
+        }
+
+        /* EVPN VTEP, the default VRF's L3VNI, the peer of every test port's ES and, unless told
+           otherwise, the VXLAN next hop to the peer, held by an EVPN route as RouteOrch would. */
         void ConfigureEvpnMhDetour(bool with_peer = true, bool with_nexthop = true)
         {
             Table tunnel_table(m_app_db.get(), APP_VXLAN_TUNNEL_TABLE_NAME);
@@ -372,8 +397,10 @@ namespace neighorch_test
 
             if (with_peer)
             {
-                Table peer_table(m_config_db.get(), "EVPN_MH_PEER");
-                peer_table.set("str-8122x-02", { { "vtep_ip", PEER_VTEP }, { "router_mac", PEER_RMAC } });
+                for (const auto &port : { ETHERNET0, ETHERNET4, ETHERNET8, PORTCHANNEL1, string("PortChannel2") })
+                {
+                    SetEsPeers(port, { { PEER_VTEP, PEER_RMAC } });
+                }
             }
             if (with_nexthop)
             {
@@ -983,6 +1010,162 @@ namespace neighorch_test
 
         EXPECT_EQ(gNeighOrch->m_evpnMhDetours.size(), 0u);
         EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+        ASSERT_EQ(gNeighOrch->m_evpnMhPending.count(VLAN1000_NEIGH), 1u);
+        EXPECT_EQ(gNeighOrch->m_evpnMhPending[VLAN1000_NEIGH], ETHERNET0);
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourStartsOnceFrrNamesAPeer)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ConfigureEvpnMhDetour(false);
+        PortDown(ETHERNET0, VLAN_1000, MAC1);
+        ASSERT_EQ(gNeighOrch->m_evpnMhPending.count(VLAN1000_NEIGH), 1u);
+
+        // Another port's peers do not start it.
+        EXPECT_CALL(*mock_sai_route_api, create_route_entry(_, _, _)).Times(0);
+        SetEsPeers(ETHERNET4, { { PEER_VTEP, PEER_RMAC } });
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.size(), 0u);
+
+        DetourRoute route;
+        ExpectDetourRouteAdd(route);
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry);
+        SetEsPeers(ETHERNET0, { { PEER_VTEP, PEER_RMAC } });
+
+        ASSERT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 1u);
+        EXPECT_EQ(gNeighOrch->m_evpnMhPending.size(), 0u);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+        EXPECT_TRUE(IsHostRoute(route.prefix, TEST_IP));
+        EXPECT_EQ(route.nh_id, DETOUR_NH_ID);
+
+        EXPECT_CALL(*mock_sai_route_api, remove_route_entry(_)).WillOnce(Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        PortUp(ETHERNET0);
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.size(), 0u);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhPendingDetourEndsWithPortUp)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ConfigureEvpnMhDetour(false);
+        PortDown(ETHERNET0, VLAN_1000, MAC1);
+        ASSERT_EQ(gNeighOrch->m_evpnMhPending.count(VLAN1000_NEIGH), 1u);
+        Table(m_app_db.get(), APP_NEIGH_RESOLVE_TABLE_NAME).del(VLAN_1000 + ":" + TEST_IP);
+
+        PortUp(ETHERNET0);
+        EXPECT_EQ(gNeighOrch->m_evpnMhPending.size(), 0u);
+        EXPECT_TRUE(HasNeighResolveKey(VLAN_1000, TEST_IP));
+
+        EXPECT_CALL(*mock_sai_route_api, create_route_entry(_, _, _)).Times(0);
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(0);
+        SetEsPeers(ETHERNET0, { { PEER_VTEP, PEER_RMAC } });
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.size(), 0u);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourSpreadsHostsOverPeers)
+    {
+        // FNV-1a picks the second peer by VTEP for 10.10.10.10 and the first for 10.10.10.11.
+        const string ip2 = "10.10.10.11";
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(2);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        LearnNeighbor(VLAN_1000, ip2, MAC1);
+        ConfigureEvpnMhDetour(false);
+        gNeighOrch->m_syncdNextHops[DetourNextHop(PEER2_VTEP, PEER2_RMAC)] = { DETOUR_NH2_ID, 1, 0 };
+        // Listed out of order: the choice follows the VTEPs, not FRR's order.
+        SetEsPeers(ETHERNET0, { { PEER2_VTEP, PEER2_RMAC }, { PEER_VTEP, PEER_RMAC } });
+
+        EXPECT_CALL(*mock_sai_route_api, create_route_entry(_, _, _))
+            .Times(2)
+            .WillRepeatedly(Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(2);
+        PortDown(ETHERNET0, VLAN_1000, MAC1);
+
+        ASSERT_EQ(gNeighOrch->m_evpnMhDetours.size(), 2u);
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours[VLAN1000_NEIGH].nexthop, DetourNextHop(PEER2_VTEP, PEER2_RMAC));
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours[NeighborEntry(ip2, VLAN_1000)].nexthop, DetourNextHop());
+        EXPECT_EQ(gNeighOrch->getNextHopRefCount(DetourNextHop()), 2);
+        EXPECT_EQ(gNeighOrch->getNextHopRefCount(DetourNextHop(PEER2_VTEP, PEER2_RMAC)), 2);
+    }
+
+    static sai_object_id_t s_movedNextHop = SAI_NULL_OBJECT_ID;
+    static uint32_t s_routeMoves = 0;
+
+    static sai_status_t RecordRouteMove(const sai_route_entry_t *, const sai_attribute_t *attr)
+    {
+        if (attr->id == SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID)
+        {
+            s_movedNextHop = attr->value.oid;
+        }
+        s_routeMoves++;
+        return SAI_STATUS_SUCCESS;
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourMovesOnlyWhenItsPeerLeaves)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ConfigureEvpnMhDetour();
+        gNeighOrch->m_syncdNextHops[DetourNextHop(PEER2_VTEP, PEER2_RMAC)] = { DETOUR_NH2_ID, 1, 0 };
+        sai_route_api->set_route_entry_attribute = RecordRouteMove;
+        s_routeMoves = 0;
+
+        DetourRoute route;
+        ExpectDetourRouteAdd(route);
+        PortDown(ETHERNET0, VLAN_1000, MAC1);
+        ASSERT_EQ(gNeighOrch->m_evpnMhDetours[VLAN1000_NEIGH].nexthop, DetourNextHop());
+
+        // A second peer joins: the host would hash to it, but its detour stays where it is.
+        SetEsPeers(ETHERNET0, { { PEER_VTEP, PEER_RMAC }, { PEER2_VTEP, PEER2_RMAC } });
+        EXPECT_EQ(s_routeMoves, 0u);
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours[VLAN1000_NEIGH].nexthop, DetourNextHop());
+
+        // Its peer leaves: the route moves to the other one before the old next hop goes.
+        SetEsPeers(ETHERNET0, { { PEER2_VTEP, PEER2_RMAC } });
+        EXPECT_EQ(s_routeMoves, 1u);
+        EXPECT_EQ(s_movedNextHop, DETOUR_NH2_ID);
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours[VLAN1000_NEIGH].nexthop, DetourNextHop(PEER2_VTEP, PEER2_RMAC));
+        EXPECT_EQ(gNeighOrch->getNextHopRefCount(DetourNextHop()), 1);
+        EXPECT_EQ(gNeighOrch->getNextHopRefCount(DetourNextHop(PEER2_VTEP, PEER2_RMAC)), 2);
+
+        // The peer comes back with a new router MAC: a different next hop, so the route moves.
+        const NextHopKey new_rmac = DetourNextHop(PEER2_VTEP, PEER_RMAC);
+        gNeighOrch->m_syncdNextHops[new_rmac] = { DETOUR_NH_ID + 2, 1, 0 };
+        SetEsPeers(ETHERNET0, { { PEER2_VTEP, PEER_RMAC } });
+        EXPECT_EQ(s_routeMoves, 2u);
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours[VLAN1000_NEIGH].nexthop, new_rmac);
+
+        // No peer left: nothing else reaches the host, so the detour stays.
+        EXPECT_CALL(*mock_sai_route_api, remove_route_entry(_)).Times(0);
+        SetEsPeers(ETHERNET0, {});
+        EXPECT_EQ(s_routeMoves, 2u);
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours.count(VLAN1000_NEIGH), 1u);
+        EXPECT_TRUE(gEvpnMhOrch->getEsPeers(ETHERNET0).empty());
+    }
+
+    static sai_status_t FailRouteMove(const sai_route_entry_t *, const sai_attribute_t *)
+    {
+        return SAI_STATUS_FAILURE;
+    }
+
+    TEST_F(NeighOrchTest, EvpnMhDetourKeepsRouteWhenMoveFails)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ConfigureEvpnMhDetour();
+        gNeighOrch->m_syncdNextHops[DetourNextHop(PEER2_VTEP, PEER2_RMAC)] = { DETOUR_NH2_ID, 1, 0 };
+        sai_route_api->set_route_entry_attribute = FailRouteMove;
+
+        DetourRoute route;
+        ExpectDetourRouteAdd(route);
+        PortDown(ETHERNET0, VLAN_1000, MAC1);
+
+        SetEsPeers(ETHERNET0, { { PEER2_VTEP, PEER2_RMAC } });
+        EXPECT_EQ(gNeighOrch->m_evpnMhDetours[VLAN1000_NEIGH].nexthop, DetourNextHop());
+        EXPECT_EQ(gNeighOrch->getNextHopRefCount(DetourNextHop()), 2);
+        EXPECT_EQ(gNeighOrch->getNextHopRefCount(DetourNextHop(PEER2_VTEP, PEER2_RMAC)), 1);
     }
 
     TEST_F(NeighOrchTest, EvpnMhDetourNeedsActiveVtepToCreateNextHop)

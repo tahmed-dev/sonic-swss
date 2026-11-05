@@ -160,9 +160,11 @@ void MockOrchTest::SetUp()
     // processes bridge ports and VLAN members (matches production code order)
     TableConnector appDbDfTable(m_app_db.get(), "EVPN_DF_TABLE");
     TableConnector confDbEvpnEsTable(m_config_db.get(), "EVPN_ETHERNET_SEGMENT");
+    TableConnector appDbEsPeerTable(m_app_db.get(), APP_EVPN_ES_PEER_TABLE_NAME);
     vector<TableConnector> evpn_df_es_table_connectors = {
         appDbDfTable,
         confDbEvpnEsTable,
+        appDbEsPeerTable,
     };
     gEvpnMhOrch = new EvpnMhOrch(evpn_df_es_table_connectors);
     gDirectory.set(gEvpnMhOrch);

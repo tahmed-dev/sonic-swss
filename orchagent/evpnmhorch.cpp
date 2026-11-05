@@ -1,8 +1,13 @@
 #include "evpnmhorch.h"
 
+#include <algorithm>
+
+#include "neighorch.h"
 #include "portsorch.h"
+#include "tokenize.h"
 
 extern PortsOrch *gPortsOrch;
+extern NeighOrch *gNeighOrch;
 
 extern sai_vlan_api_t *sai_vlan_api;
 
@@ -273,6 +278,85 @@ void EvpnMhOrch::doEvpnEsDfTask(Consumer &consumer)
     }
 }
 
+/* "vteps" and "router_macs", comma-separated and in the same order, as fpmsyncd writes them. */
+static bool parseEsPeers(const std::string &port, const std::vector<FieldValueTuple> &fvs,
+                         std::vector<EvpnMhEsPeer> &peers)
+{
+    std::vector<std::string> vteps, macs;
+    for (const auto &fv : fvs)
+    {
+        if (fvField(fv) == "vteps")
+        {
+            vteps = tokenize(fvValue(fv), ',');
+        }
+        else if (fvField(fv) == "router_macs")
+        {
+            macs = tokenize(fvValue(fv), ',');
+        }
+    }
+
+    if (vteps.size() != macs.size())
+    {
+        SWSS_LOG_ERROR("EVPN-MH: %s: %zu ES peer VTEPs but %zu router MACs", port.c_str(),
+                       vteps.size(), macs.size());
+        return false;
+    }
+
+    try
+    {
+        for (size_t i = 0; i < vteps.size(); i++)
+        {
+            peers.push_back({ swss::IpAddress(vteps[i]), swss::MacAddress(macs[i]) });
+        }
+    }
+    catch (const std::exception &e)
+    {
+        SWSS_LOG_ERROR("EVPN-MH: %s: bad ES peer: %s", port.c_str(), e.what());
+        return false;
+    }
+
+    std::sort(peers.begin(), peers.end(),
+              [](const EvpnMhEsPeer &a, const EvpnMhEsPeer &b) { return a.vtep < b.vtep; });
+    return true;
+}
+
+/* The peers FRR names for each local Ethernet Segment in pure-L3 multihoming, by the ES's port.
+   NeighOrch reaches a host through one of them while the host's port is down. */
+void EvpnMhOrch::doEvpnEsPeerTask(Consumer &consumer)
+{
+    auto it = consumer.m_toSync.begin();
+
+    while (it != consumer.m_toSync.end())
+    {
+        KeyOpFieldsValuesTuple t = it->second;
+        string port = kfvKey(t);
+        string op = kfvOp(t);
+        it = consumer.m_toSync.erase(it);
+
+        std::vector<EvpnMhEsPeer> peers;
+        if (op == SET_COMMAND && !parseEsPeers(port, kfvFieldsValues(t), peers))
+        {
+            /* A retry reads the same; keep the last list. */
+            continue;
+        }
+
+        if (peers.empty())
+        {
+            m_esPeers.erase(port);
+        }
+        else
+        {
+            m_esPeers[port] = peers;
+        }
+        SWSS_LOG_NOTICE("EVPN-MH: %s has %zu ES peers", port.c_str(), peers.size());
+
+        if (gNeighOrch)
+        {
+            gNeighOrch->evpnMhEsPeersChanged(port);
+        }
+    }
+}
+
 void EvpnMhOrch::doTask(Consumer &consumer)
 {
     SWSS_LOG_ENTER();
@@ -282,13 +366,21 @@ void EvpnMhOrch::doTask(Consumer &consumer)
     {
         doEvpnEsDfTask(consumer);
     }
-    else
+    else if (table_name == "EVPN_ETHERNET_SEGMENT")
     {
-        if (table_name == "EVPN_ETHERNET_SEGMENT")
-        {
-            doEvpnEsIntfTask(consumer);
-        }
+        doEvpnEsIntfTask(consumer);
     }
+    else if (table_name == APP_EVPN_ES_PEER_TABLE_NAME)
+    {
+        doEvpnEsPeerTask(consumer);
+    }
+}
+
+const std::vector<EvpnMhEsPeer> &EvpnMhOrch::getEsPeers(const std::string &port_name) const
+{
+    static const std::vector<EvpnMhEsPeer> none;
+    auto it = m_esPeers.find(port_name);
+    return it != m_esPeers.end() ? it->second : none;
 }
 
 bool EvpnMhOrch::isInterfaceDF(const std::string &port_name, sai_vlan_id_t vlan_id)

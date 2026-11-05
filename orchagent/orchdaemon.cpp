@@ -259,10 +259,12 @@ bool OrchDaemon::init()
     // processes bridge ports and VLAN members (fixes warm boot ordering)
     TableConnector appDbDfTable(m_applDb, "EVPN_DF_TABLE");
     TableConnector confDbEvpnEsTable(m_configDb, "EVPN_ETHERNET_SEGMENT");
+    TableConnector appDbEsPeerTable(m_applDb, APP_EVPN_ES_PEER_TABLE_NAME);
 
     vector<TableConnector> evpn_df_es_table_connectors = {
         appDbDfTable,
         confDbEvpnEsTable,
+        appDbEsPeerTable,
     };
 
     gEvpnMhOrch = new EvpnMhOrch(evpn_df_es_table_connectors);

@@ -10,6 +10,7 @@
 #include "nhgorch.h"
 #include "vrforch.h"
 #include "vxlanorch.h"
+#include "evpnmhorch.h"
 
 #include <boost/algorithm/string.hpp>
 
@@ -29,6 +30,7 @@ extern BfdOrch *gBfdOrch;
 extern size_t gMaxBulkSize;
 extern string gMyHostName;
 extern NeighOrch *gNeighOrch;
+extern EvpnMhOrch *gEvpnMhOrch;
 extern string gMyAsicName;
 
 extern bool isVoqChassisDbInUse();
@@ -218,9 +220,22 @@ void NeighOrch::processFDBAdd(const FdbEntry &entry)
         if (neighborEntry.first.alias == vlan.m_alias &&
             neighborEntry.second.mac == entry.mac)
         {
-            /* EVPN-MH workaround: learned locally again, so stop sending it to the peer. A LAG
-               member learns before it is enabled (seen on Cisco 8000), so on a port that does
-               not forward yet the detour stays, following the MAC, until a member is. */
+            /* EVPN-MH workaround: learned locally again, so stop sending it to a peer, or waiting
+               to. A LAG member learns before it is enabled (seen on Cisco 8000), so on a port that
+               does not forward yet the detour stays, following the MAC, until a member is. */
+            auto pending = m_evpnMhPending.find(neighborEntry.first);
+            if (pending != m_evpnMhPending.end())
+            {
+                Port port;
+                if (m_portsOrch->getPort(entry.port_name, port) && !evpnMhPortForwards(port))
+                {
+                    pending->second = port.m_alias;
+                }
+                else
+                {
+                    m_evpnMhPending.erase(pending);
+                }
+            }
             auto detour = m_evpnMhDetours.find(neighborEntry.first);
             if (detour != m_evpnMhDetours.end())
             {
@@ -365,13 +380,13 @@ void NeighOrch::processFDBFlushUpdate(const FdbFlushUpdate& update)
 
 /*
  * EVPN-MH workaround (lab only): a host on an Ethernet Segment whose local port is down is
- * still reachable through the ES peer, but nothing routes it there for an L3VNI-only segment.
- * Route the host over the L3VNI, VXLAN to the peer VTEP named in CONFIG_DB EVPN_MH_PEER, and
- * take its neighbor out of hardware, which would otherwise win over the host route. The peer
- * decapsulates into the VRF and delivers on its own link. Port up or a local relearn of the
- * MAC ends the detour.
+ * still reachable through the ES peers, but nothing routes it there for an L3VNI-only segment.
+ * Route the host over the L3VNI, VXLAN to one of the peers FRR names for the segment (APP_DB
+ * EVPN_ES_PEER_TABLE, through EvpnMhOrch), and take its neighbor out of hardware, which would
+ * otherwise win over the host route. The peer decapsulates into the VRF and delivers on its own
+ * link. Port up or a local relearn of the MAC ends the detour.
  */
-static bool setEvpnMhDetourRoute(bool add, sai_object_id_t vr_id, const IpAddress &ip, sai_object_id_t nh_id)
+static sai_route_entry_t evpnMhDetourRouteEntry(sai_object_id_t vr_id, const IpAddress &ip)
 {
     IpPrefix prefix(ip.to_string());
     sai_route_entry_t route_entry;
@@ -379,6 +394,12 @@ static bool setEvpnMhDetourRoute(bool add, sai_object_id_t vr_id, const IpAddres
     route_entry.vr_id = vr_id;
     copy(route_entry.destination, prefix);
     subnet(route_entry.destination, route_entry.destination);
+    return route_entry;
+}
+
+static bool setEvpnMhDetourRoute(bool add, sai_object_id_t vr_id, const IpAddress &ip, sai_object_id_t nh_id)
+{
+    sai_route_entry_t route_entry = evpnMhDetourRouteEntry(vr_id, ip);
 
     sai_status_t status;
     if (add)
@@ -406,11 +427,11 @@ static bool setEvpnMhDetourRoute(bool add, sai_object_id_t vr_id, const IpAddres
     if (status != SAI_STATUS_SUCCESS)
     {
         SWSS_LOG_ERROR("EVPN-MH: failed to %s detour route %s, rv:%d",
-                       add ? "add" : "remove", prefix.to_string().c_str(), status);
+                       add ? "add" : "remove", ip.to_string().c_str(), status);
         return false;
     }
 
-    auto crm = prefix.isV4() ? CrmResourceType::CRM_IPV4_ROUTE : CrmResourceType::CRM_IPV6_ROUTE;
+    auto crm = ip.isV4() ? CrmResourceType::CRM_IPV4_ROUTE : CrmResourceType::CRM_IPV6_ROUTE;
     if (add)
     {
         gCrmOrch->incCrmResUsedCounter(crm);
@@ -422,49 +443,100 @@ static bool setEvpnMhDetourRoute(bool add, sai_object_id_t vr_id, const IpAddres
     return true;
 }
 
-bool NeighOrch::getEvpnMhPeer(IpAddress &vtep, MacAddress &router_mac, string &nh_mode)
+static bool setEvpnMhDetourNextHop(sai_object_id_t vr_id, const IpAddress &ip, sai_object_id_t nh_id)
 {
-    if (!m_cfgDb)
-    {
-        m_cfgDb = make_unique<DBConnector>("CONFIG_DB", 0);
-    }
+    sai_route_entry_t route_entry = evpnMhDetourRouteEntry(vr_id, ip);
+    sai_attribute_t attr;
+    attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+    attr.value.oid = nh_id;
 
-    Table peers(m_cfgDb.get(), "EVPN_MH_PEER");
-    vector<string> keys;
-    peers.getKeys(keys);
-    if (keys.empty())
+    sai_status_t status = sai_route_api->set_route_entry_attribute(&route_entry, &attr);
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_ERROR("EVPN-MH: failed to move detour route %s, rv:%d", ip.to_string().c_str(), status);
+        return false;
+    }
+    return true;
+}
+
+/* FNV-1a over the address: the same host picks the same peer on every run. */
+static uint32_t evpnMhHostHash(const IpAddress &host)
+{
+    const ip_addr_t addr = host.getIp();
+    const uint8_t *bytes = addr.family == AF_INET ? reinterpret_cast<const uint8_t *>(&addr.ip_addr.ipv4_addr)
+                                                  : addr.ip_addr.ipv6_addr;
+    size_t len = addr.family == AF_INET ? sizeof(addr.ip_addr.ipv4_addr) : sizeof(addr.ip_addr.ipv6_addr);
+
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < len; i++)
+    {
+        hash ^= bytes[i];
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+/* The peer to reach a host through: one of FRR's peers of the ES on the host's port, spread by
+   the host's address over them. */
+bool NeighOrch::chooseEvpnMhPeer(const string &port, const IpAddress &host, IpAddress &vtep,
+                                 MacAddress &router_mac) const
+{
+    if (!gEvpnMhOrch)
     {
         return false;
     }
 
-    string ip, mac;
-    if (!peers.hget(keys[0], "vtep_ip", ip) || !peers.hget(keys[0], "router_mac", mac))
+    const vector<EvpnMhEsPeer> &peers = gEvpnMhOrch->getEsPeers(port);
+    if (peers.empty())
     {
-        SWSS_LOG_ERROR("EVPN-MH: EVPN_MH_PEER|%s needs vtep_ip and router_mac", keys[0].c_str());
         return false;
     }
 
-    if (!peers.hget(keys[0], "nh_mode", nh_mode))
+    const EvpnMhEsPeer &peer = peers[evpnMhHostHash(host) % peers.size()];
+    vtep = peer.vtep;
+    router_mac = peer.router_mac;
+    return true;
+}
+
+/* Holds a VXLAN next hop to the peer on the source VTEP's tunnel, keyed as RouteOrch keys an
+   EVPN route's next hop through the L3VNI's VLAN so the two share it, creating it if need be. */
+bool NeighOrch::acquireEvpnMhNextHop(const IpAddress &vtep, const MacAddress &router_mac, uint32_t vni,
+                                     EvpnMhDetour &detour)
+{
+    VRFOrch *vrf_orch = gDirectory.get<VRFOrch*>();
+    EvpnNvoOrch *evpn_orch = gDirectory.get<EvpnNvoOrch*>();
+    VxlanTunnelOrch *tunnel_orch = gDirectory.get<VxlanTunnelOrch*>();
+    if (!vrf_orch || !evpn_orch || !tunnel_orch || !evpn_orch->getEVPNVtep())
     {
-        nh_mode = "p2mp";
-    }
-    if (nh_mode != "p2mp" && nh_mode != "dip" && nh_mode != "routeorch")
-    {
-        SWSS_LOG_ERROR("EVPN-MH: EVPN_MH_PEER|%s nh_mode %s is not p2mp, dip or routeorch",
-                       keys[0].c_str(), nh_mode.c_str());
         return false;
     }
 
-    try
+    VxlanTunnel *source = evpn_orch->getEVPNVtep();
+    int l3vni_vlan = vrf_orch->getL3VniVlan(vni);
+    string alias = l3vni_vlan > 0 ? "vni" + string(VLAN_PREFIX) + to_string(l3vni_vlan) : "";
+    NextHopKey nexthop(vtep, alias, router_mac, vni, true);
+
+    if (!hasNextHop(nexthop))
     {
-        vtep = IpAddress(ip);
-        router_mac = MacAddress(mac);
+        if (!source->isActive())
+        {
+            SWSS_LOG_ERROR("EVPN-MH: VTEP %s not active for a next hop to %s", source->getTunnelName().c_str(),
+                           vtep.to_string().c_str());
+            return false;
+        }
+        IpAddress dip = vtep;
+        sai_object_id_t nh_id = tunnel_orch->createNextHopTunnel(source->getTunnelName(), dip, router_mac, vni);
+        if (nh_id == SAI_NULL_OBJECT_ID)
+        {
+            SWSS_LOG_ERROR("EVPN-MH: no next hop to %s vni %u", vtep.to_string().c_str(), vni);
+            return false;
+        }
+        m_syncdNextHops[nexthop] = { nh_id, 0, 0 };
     }
-    catch (const exception &e)
-    {
-        SWSS_LOG_ERROR("EVPN-MH: EVPN_MH_PEER|%s is invalid: %s", keys[0].c_str(), e.what());
-        return false;
-    }
+    increaseNextHopRefCount(nexthop);
+
+    detour.tunnel = source->getTunnelName();
+    detour.nexthop = nexthop;
     return true;
 }
 
@@ -485,10 +557,6 @@ void NeighOrch::releaseEvpnMhNextHop(const EvpnMhDetour &detour)
         return;
     }
     removeOverlayNextHop(nexthop);
-    if (detour.tunnel_user)
-    {
-        tunnel_orch->delTunnelUser(dip.to_string(), nexthop.vni, 0, TUNNEL_USER_IP, detour.vr_id);
-    }
 }
 
 bool NeighOrch::startEvpnMhDetour(const NeighborEntry &neighborEntry, const Port &vlan, const string &port)
@@ -506,73 +574,39 @@ bool NeighOrch::startEvpnMhDetour(const NeighborEntry &neighborEntry, const Port
 
     VRFOrch *vrf_orch = gDirectory.get<VRFOrch*>();
     EvpnNvoOrch *evpn_orch = gDirectory.get<EvpnNvoOrch*>();
-    VxlanTunnelOrch *tunnel_orch = gDirectory.get<VxlanTunnelOrch*>();
-    if (!vrf_orch || !evpn_orch || !tunnel_orch || !evpn_orch->getEVPNVtep())
+    if (!vrf_orch || !evpn_orch || !evpn_orch->getEVPNVtep())
     {
         return false;
     }
 
     string vrf_name = vlan.m_vr_id == gVirtualRouterId ? "default" : vrf_orch->getVRFname(vlan.m_vr_id);
     uint32_t vni = vrf_orch->getVRFmappedVNI(vrf_name);
-    IpAddress vtep;
-    MacAddress router_mac;
-    string nh_mode;
-    if (!vni || !getEvpnMhPeer(vtep, router_mac, nh_mode))
+    if (!vni)
     {
         return false;
     }
 
-    /* nh_mode picks how the encap next hop is built. p2mp: on the source VTEP's tunnel alone.
-       routeorch: as RouteOrch builds an EVPN route's, adding a P2P tunnel to the peer. dip: on
-       that P2P tunnel. Outside dip it is keyed as RouteOrch keys it, so the two share it. */
-    VxlanTunnel *source = evpn_orch->getEVPNVtep();
+    IpAddress vtep;
+    MacAddress router_mac;
+    if (!chooseEvpnMhPeer(port, ip, vtep, router_mac))
+    {
+        if (!m_evpnMhPending.count(neighborEntry))
+        {
+            SWSS_LOG_NOTICE("EVPN-MH: %s on %s (%s down) waits for FRR to name an ES peer",
+                            ip.to_string().c_str(), neighborEntry.alias.c_str(), port.c_str());
+        }
+        m_evpnMhPending[neighborEntry] = port;
+        return false;
+    }
+
     EvpnMhDetour detour;
     detour.port = port;
     detour.vr_id = vlan.m_vr_id;
-    detour.tunnel = source->getTunnelName();
-    detour.tunnel_user = nh_mode != "p2mp";
-    int l3vni_vlan = vrf_orch->getL3VniVlan(vni);
-    string alias = l3vni_vlan > 0 ? "vni" + string(VLAN_PREFIX) + to_string(l3vni_vlan) : "";
-    if (nh_mode == "dip")
+    if (!acquireEvpnMhNextHop(vtep, router_mac, vni, detour))
     {
-        tunnel_orch->getTunnelNameFromDIP(vtep.to_string(), detour.tunnel);
-        alias += "-dip";
+        return false;
     }
-    detour.nexthop = NextHopKey(vtep, alias, router_mac, vni, true);
     const NextHopKey &nexthop = detour.nexthop;
-
-    if (hasNextHop(nexthop))
-    {
-        /* Built by RouteOrch, which owns its tunnel user. */
-        detour.tunnel_user = false;
-    }
-    else
-    {
-        if (!source->isActive())
-        {
-            SWSS_LOG_ERROR("EVPN-MH: VTEP %s not active for %s", detour.tunnel.c_str(), ip.to_string().c_str());
-            return false;
-        }
-        if (detour.tunnel_user && !tunnel_orch->addTunnelUser(vtep.to_string(), vni, 0, TUNNEL_USER_IP, vlan.m_vr_id))
-        {
-            SWSS_LOG_ERROR("EVPN-MH: no remote VTEP %s for %s", vtep.to_string().c_str(), ip.to_string().c_str());
-            return false;
-        }
-        IpAddress dip = vtep;
-        sai_object_id_t nh_id = tunnel_orch->createNextHopTunnel(detour.tunnel, dip, router_mac, vni);
-        if (nh_id == SAI_NULL_OBJECT_ID)
-        {
-            SWSS_LOG_ERROR("EVPN-MH: no %s next hop to %s for %s", nh_mode.c_str(),
-                           vtep.to_string().c_str(), ip.to_string().c_str());
-            if (detour.tunnel_user)
-            {
-                tunnel_orch->delTunnelUser(vtep.to_string(), vni, 0, TUNNEL_USER_IP, vlan.m_vr_id);
-            }
-            return false;
-        }
-        m_syncdNextHops[nexthop] = { nh_id, 0, 0 };
-    }
-    increaseNextHopRefCount(nexthop);
 
     /* The neighbor goes first: its host entry would win over the detour route. */
     bool was_programmed = isHwConfigured(neighborEntry);
@@ -594,11 +628,97 @@ bool NeighOrch::startEvpnMhDetour(const NeighborEntry &neighborEntry, const Port
         return false;
     }
 
+    m_evpnMhPending.erase(neighborEntry);
     m_evpnMhDetours[neighborEntry] = detour;
-    SWSS_LOG_NOTICE("EVPN-MH: %s on %s (%s down) via VXLAN to %s vni %u (%s)",
+    SWSS_LOG_NOTICE("EVPN-MH: %s on %s (%s down) via VXLAN to %s vni %u",
                     ip.to_string().c_str(), neighborEntry.alias.c_str(), port.c_str(),
-                    vtep.to_string().c_str(), vni, nh_mode.c_str());
+                    vtep.to_string().c_str(), vni);
     return true;
+}
+
+/* Moves a detour to another peer of its ES: the route takes the new next hop before the old
+   one is released. */
+void NeighOrch::rehomeEvpnMhDetour(const NeighborEntry &neighborEntry, EvpnMhDetour &detour)
+{
+    const IpAddress &ip = neighborEntry.ip_address;
+    IpAddress vtep;
+    MacAddress router_mac;
+    if (!chooseEvpnMhPeer(detour.port, ip, vtep, router_mac))
+    {
+        return;
+    }
+
+    EvpnMhDetour moved = detour;
+    if (!acquireEvpnMhNextHop(vtep, router_mac, detour.nexthop.vni, moved))
+    {
+        return;
+    }
+    if (!setEvpnMhDetourNextHop(detour.vr_id, ip, getNextHopId(moved.nexthop)))
+    {
+        releaseEvpnMhNextHop(moved);
+        return;
+    }
+    releaseEvpnMhNextHop(detour);
+
+    SWSS_LOG_NOTICE("EVPN-MH: %s on %s (%s down) moved from %s to %s", ip.to_string().c_str(),
+                    neighborEntry.alias.c_str(), detour.port.c_str(),
+                    detour.nexthop.ip_address.to_string().c_str(), vtep.to_string().c_str());
+    detour = moved;
+}
+
+/* FRR changed the peers of the ES on the port: start the detours that waited for one, and move
+   each detour whose peer left, or changed its router MAC, to one that is there. With no peer
+   left the detours stay as they are. */
+void NeighOrch::evpnMhEsPeersChanged(const string &port)
+{
+    vector<NeighborEntry> pending;
+    for (const auto &entry : m_evpnMhPending)
+    {
+        if (entry.second == port)
+        {
+            pending.push_back(entry.first);
+        }
+    }
+
+    Port port_obj;
+    bool port_forwards = m_portsOrch->getPort(port, port_obj) && evpnMhPortForwards(port_obj);
+    for (const auto &entry : pending)
+    {
+        Port vlan;
+        if (port_forwards || !m_syncdNeighbors.count(entry) || !m_portsOrch->getPort(entry.alias, vlan))
+        {
+            m_evpnMhPending.erase(entry);
+            continue;
+        }
+        startEvpnMhDetour(entry, vlan, port);
+    }
+
+    if (!gEvpnMhOrch)
+    {
+        return;
+    }
+    const vector<EvpnMhEsPeer> &peers = gEvpnMhOrch->getEsPeers(port);
+    if (peers.empty())
+    {
+        return;
+    }
+
+    for (auto &detour : m_evpnMhDetours)
+    {
+        if (detour.second.port != port)
+        {
+            continue;
+        }
+
+        const NextHopKey &nexthop = detour.second.nexthop;
+        auto peer = find_if(peers.begin(), peers.end(), [&nexthop](const EvpnMhEsPeer &p) {
+            return p.vtep == nexthop.ip_address && p.router_mac == nexthop.mac_address;
+        });
+        if (peer == peers.end())
+        {
+            rehomeEvpnMhDetour(detour.first, detour.second);
+        }
+    }
 }
 
 void NeighOrch::endEvpnMhDetour(const NeighborEntry &neighborEntry)
@@ -636,6 +756,18 @@ void NeighOrch::endEvpnMhDetoursOnPort(const string &port, const string &vlan)
             entries.push_back(detour.first);
         }
     }
+    for (auto it = m_evpnMhPending.begin(); it != m_evpnMhPending.end();)
+    {
+        if (it->second == port && (vlan.empty() || it->first.alias == vlan))
+        {
+            entries.push_back(it->first);
+            it = m_evpnMhPending.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
 
     for (const auto &entry : entries)
     {
@@ -654,6 +786,13 @@ bool NeighOrch::hasEvpnMhDetoursOnPort(const string &port) const
     for (const auto &detour : m_evpnMhDetours)
     {
         if (detour.second.port == port)
+        {
+            return true;
+        }
+    }
+    for (const auto &pending : m_evpnMhPending)
+    {
+        if (pending.second == port)
         {
             return true;
         }

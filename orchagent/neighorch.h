@@ -142,6 +142,9 @@ public:
     
     bool isNoHostRouteSupported();
 
+    /* EVPN-MH workaround: FRR changed the peers of the Ethernet Segment on the port */
+    void evpnMhEsPeersChanged(const string &port);
+
 private:
     PortsOrch *m_portsOrch;
     IntfsOrch *m_intfsOrch;
@@ -158,20 +161,21 @@ private:
     /* Existing neighbors re-resolved by processFDBResolve(), awaiting a kernel update */
     std::set<NeighborEntry> m_neighborToRefresh;
 
-    /* EVPN-MH workaround: a host whose port is down, reached through the ES peer over VXLAN */
+    /* EVPN-MH workaround: a host whose port is down, reached through an ES peer over VXLAN */
     struct EvpnMhDetour
     {
         string port;
         sai_object_id_t vr_id;
         NextHopKey nexthop;
         string tunnel;
-        bool tunnel_user;
     };
     std::map<NeighborEntry, EvpnMhDetour> m_evpnMhDetours;
+    /* Hosts whose port is down while FRR names no peer of its ES, by port: their detours start
+       once it does. */
+    std::map<NeighborEntry, string> m_evpnMhPending;
     /* Set while a detour starts or ends: re-enabling a neighbor then re-enters addNeighbor,
        which must not start another detour meanwhile. */
     bool m_evpnMhDetourBusy = false;
-    unique_ptr<DBConnector> m_cfgDb;
 
     EntityBulker<sai_neighbor_api_t> gNeighBulker;
     ObjectBulker<sai_next_hop_api_t> gNextHopBulker;
@@ -192,8 +196,10 @@ private:
     bool removePrefixRouteForNeighbor(const IpAddress& ip_address, sai_object_id_t vrf_id);
     void processFDBFlushUpdate(const FdbFlushUpdate &);
 
-    bool getEvpnMhPeer(IpAddress &vtep, MacAddress &router_mac, string &nh_mode);
+    bool chooseEvpnMhPeer(const string &port, const IpAddress &host, IpAddress &vtep, MacAddress &router_mac) const;
+    bool acquireEvpnMhNextHop(const IpAddress &vtep, const MacAddress &router_mac, uint32_t vni, EvpnMhDetour &);
     void releaseEvpnMhNextHop(const EvpnMhDetour &);
+    void rehomeEvpnMhDetour(const NeighborEntry &, EvpnMhDetour &);
     bool startEvpnMhDetour(const NeighborEntry &, const Port &vlan, const string &port);
     void endEvpnMhDetour(const NeighborEntry &);
     void endEvpnMhDetoursOnPort(const string &port, const string &vlan = "");
