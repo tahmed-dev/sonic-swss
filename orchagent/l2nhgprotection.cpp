@@ -132,6 +132,29 @@ bool L2NhgOrch::deleteProtectionRow(const string &key)
     return true;
 }
 
+bool L2NhgOrch::getProtectionPeer(uint32_t nhg_id, string &peer, string &tunnel) const
+{
+    auto group = m_protectionGroups.find(std::to_string(nhg_id));
+    if (group == m_protectionGroups.end() || group->second.deleted || group->second.oid == SAI_NULL_OBJECT_ID)
+        return false;
+    bool found = false;
+    uint32_t lowest = 0;
+    for (const auto &member : group->second.members)
+    {
+        uint32_t id = 0;
+        if (!protectionId(member.first, id) || (found && id >= lowest) || !protectionMemberReady(member.first))
+            continue;
+        const auto &ready = m_protectionMembers.at(member.first);
+        auto known = m_protectionPeers.find(ready.peer);
+        if (known == m_protectionPeers.end()) continue;
+        found = true;
+        lowest = id;
+        peer = ready.peer;
+        tunnel = known->second.tunnel;
+    }
+    return found;
+}
+
 bool L2NhgOrch::protectionMemberReady(const string &key) const
 {
     auto member = m_protectionMembers.find(key);

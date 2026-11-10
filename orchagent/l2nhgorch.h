@@ -54,6 +54,9 @@ public:
     /* EVPN-MH workaround, drop with the SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT fix. */
     bool getGroupSoleVtep(const std::string &nhg_id, std::string &vtep_ip) const;
     bool getNhgOid(uint32_t nhg_id, sai_object_id_t &oid) const;
+    // [lab] The ES peer (VTEP) and its tunnel of a protection group's ready
+    // member with the lowest ID, for the bridge-port protection MAC move.
+    bool getProtectionPeer(uint32_t nhg_id, string &peer, string &tunnel) const;
     // Counted compatibility API for synchronous callers. Protection attachment
     // should use the identity-safe reservation API below.
     bool refNhg(uint32_t nhg_id);

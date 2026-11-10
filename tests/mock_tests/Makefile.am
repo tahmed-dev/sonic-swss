@@ -145,6 +145,7 @@ tests_SOURCES = aclorch_ut.cpp \
                 $(top_srcdir)/orchagent/bpprotattachment.cpp \
                 $(top_srcdir)/orchagent/bpprotevents.cpp \
                 $(top_srcdir)/orchagent/bpprotfsm.cpp \
+                $(top_srcdir)/orchagent/bpprotmacmove.cpp \
                 $(top_srcdir)/orchagent/cbf/cbfnhgorch.cpp \
                 $(top_srcdir)/orchagent/cbf/nhgmaporch.cpp \
                 $(top_srcdir)/orchagent/neighorch.cpp \

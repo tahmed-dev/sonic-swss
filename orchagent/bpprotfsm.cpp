@@ -139,6 +139,7 @@ void BpProtOrch::evaluatePath(Attachment &attachment, const BpProtEntry &policy,
 bool BpProtOrch::reconcileProgramming(const std::string &ifname, Attachment &attachment,
     sai_object_id_t group, bool attaching)
 {
+    if (macMoveSwitchover()) return reconcileMacMove(ifname, attachment, group, attaching);
     // A new association cannot inherit verification/backoff for an old group.
     if (attachment.verificationGroup != group)
     {
@@ -255,6 +256,9 @@ bool BpProtOrch::reconcileProgramming(const std::string &ifname, Attachment &att
 void BpProtOrch::reconcilePath(const std::string &ifname, Attachment &attachment, sai_object_id_t group,
     bool pendingReplacement)
 {
+    if (macMoveSwitchover() && attachment.selected == SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION &&
+        !macMovePeerCurrent(ifname, attachment))
+        attachment.pathPending = true;
     if (!attachment.pathPending)
     {
         publishRuntime(ifname, pendingReplacement ? "INCONSISTENT" : "STEADY",

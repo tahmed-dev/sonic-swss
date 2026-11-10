@@ -74,6 +74,7 @@ orchagent_SOURCES = \
             bpprotattachment.cpp \
             bpprotevents.cpp \
             bpprotfsm.cpp \
+            bpprotmacmove.cpp \
             port/port_capabilities.cpp \
             port/porthlpr.cpp \
             portsorch.cpp \

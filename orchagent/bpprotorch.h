@@ -7,9 +7,13 @@
 
 #include "orch.h"
 #include "logger.h"
+#include "macaddress.h"
 #include "l2nhgorch.h"
 
 class PortsOrch;
+struct FdbEntry;
+struct FdbData;
+struct FdbUpdate;
 
 #ifndef CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME
 #define CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME "BRIDGE_PORT_PROTECTION"
@@ -108,6 +112,11 @@ private:
         std::string lastReason;
         std::string lastDiagnostic;
         std::string lastResync;
+        // [lab] MAC move switchover: the peer tunnel bridge port the MACs are on,
+        // and the entries (MAC, bv_id) moved there.
+        sai_object_id_t movedPort = SAI_NULL_OBJECT_ID;
+        std::string movedPeer;
+        std::set<std::pair<swss::MacAddress, sai_object_id_t>> movedEntries;
     };
     void initializeFsmTimer();
     static uint64_t monotonicMs();
@@ -149,4 +158,26 @@ private:
     std::map<std::string, BpProtEntry> m_entries;
     void publishConfig(const std::string &ifname, const BpProtEntry &entry);
     void doTask(Consumer &consumer) override;
+
+    // [lab] MAC move switchover, until the SAI implements the protection
+    // admin mode (bpprotmacmove.cpp).
+    struct MacMovePort
+    {
+        bool createdPort = false;
+        bool createdBridgePort = false;
+    };
+    int m_macMove = -1;
+    Subject *m_fdbs = nullptr; // FdbOrch, observed while MACs may be moved
+    std::map<std::string, MacMovePort> m_macMovePorts;
+    bool macMoveSwitchover();
+    bool reconcileMacMove(const std::string &ifname, Attachment &attachment, sai_object_id_t group, bool attaching);
+    bool clearMacMove(const std::string &ifname, Attachment &attachment);
+    bool macMoveTo(const std::string &ifname, Attachment &attachment, int32_t selected);
+    bool macMovePeerPort(uint32_t nhgId, std::string &peer, sai_object_id_t &bridgePort);
+    bool macMovePeerCurrent(const std::string &ifname, const Attachment &attachment);
+    bool macMoveEntry(const FdbEntry &entry, const FdbData &data, sai_object_id_t bridgePort,
+        const std::string &peer);
+    bool macMoveRemove(const FdbEntry &entry);
+    void macMoveFdbUpdate(const FdbUpdate &update);
+    void macMoveReleasePorts();
 };

@@ -21,6 +21,7 @@
 #undef private
 #include "mock_orch_test.h"
 #include "mock_sai_api.h"
+#include "mock_sai_capability_wrap.h"
 #include "mock_table.h"
 #include "saimetadatautils.h"
 
@@ -4116,4 +4117,199 @@ TEST_F(BpProtectionFsmTest, CleanupRetryCounterAndDeadlineCannotOverflow)
     EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(refs(), 1u);
     bridgeFault.clear(); ++now; protection->doTask(*protection->m_fsmTimer);
     EXPECT_EQ(refs(), 0u);
+}
+
+namespace
+{
+// [lab] The SAI FDB as the bridge-port protection MAC move programs it.
+struct MacMoveFdb
+{
+    sai_object_id_t port = SAI_NULL_OBJECT_ID;
+    int32_t type = SAI_FDB_ENTRY_TYPE_DYNAMIC;
+    string endpoint;
+    bool allowMove = false;
+};
+map<pair<string, sai_object_id_t>, MacMoveFdb> macMoveFdbs;
+map<sai_object_id_t, map<sai_attr_id_t, sai_attribute_t>> macMoveBridges;
+sai_object_id_t macMoveBridgeAllocation = 0xb000;
+unsigned macMoveCreates = 0, macMoveCreateFailures = 0;
+pair<string, sai_object_id_t> macMoveFdbKey(const sai_fdb_entry_t *entry)
+{
+    return {MacAddress(entry->mac_address).to_string(), entry->bv_id};
+}
+sai_status_t macMoveFdbCreate(const sai_fdb_entry_t *entry, uint32_t count, const sai_attribute_t *attrs)
+{
+    ++macMoveCreates;
+    if (macMoveCreateFailures)
+    {
+        --macMoveCreateFailures;
+        return SAI_STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (macMoveFdbs.count(macMoveFdbKey(entry))) return SAI_STATUS_ITEM_ALREADY_EXISTS;
+    MacMoveFdb fdb;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        if (attrs[i].id == SAI_FDB_ENTRY_ATTR_TYPE) fdb.type = attrs[i].value.s32;
+        else if (attrs[i].id == SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID) fdb.port = attrs[i].value.oid;
+        else if (attrs[i].id == SAI_FDB_ENTRY_ATTR_ENDPOINT_IP)
+            fdb.endpoint = IpAddress(attrs[i].value.ipaddr.addr.ip4).to_string();
+        else if (attrs[i].id == SAI_FDB_ENTRY_ATTR_ALLOW_MAC_MOVE) fdb.allowMove = attrs[i].value.booldata;
+    }
+    macMoveFdbs[macMoveFdbKey(entry)] = fdb;
+    return SAI_STATUS_SUCCESS;
+}
+sai_status_t macMoveFdbRemove(const sai_fdb_entry_t *entry)
+{
+    return macMoveFdbs.erase(macMoveFdbKey(entry)) ? SAI_STATUS_SUCCESS : SAI_STATUS_ITEM_NOT_FOUND;
+}
+sai_status_t macMoveBridgeCreate(sai_object_id_t *oid, sai_object_id_t, uint32_t count, const sai_attribute_t *attrs)
+{
+    *oid = ++macMoveBridgeAllocation;
+    for (uint32_t i = 0; i < count; ++i) macMoveBridges[*oid][attrs[i].id] = attrs[i];
+    return SAI_STATUS_SUCCESS;
+}
+sai_status_t macMoveBridgeRemove(sai_object_id_t oid)
+{
+    for (const auto &fdb : macMoveFdbs)
+        if (fdb.second.port == oid) return SAI_STATUS_OBJECT_IN_USE;
+    macMoveBridges.erase(oid);
+    return SAI_STATUS_SUCCESS;
+}
+}
+
+// [lab] A SAI that cannot set the protection admin mode (or the tunnel MAC),
+// as the 8122X's Cisco SAI 1.18.1: the path is switched by moving the MACs.
+class BpProtectionMacMoveTest : public BpProtectionFsmTest
+{
+protected:
+    FdbEntry learned, pinned;
+    void PostSetUp() override
+    {
+        sai_cap_ut::setAttrCapabilityOverride([](sai_object_type_t type, sai_attr_id_t id,
+            sai_attr_capability_t *, sai_status_t *status) {
+            if (!(type == SAI_OBJECT_TYPE_BRIDGE_PORT && id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE) &&
+                !(type == SAI_OBJECT_TYPE_TUNNEL && id == SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC)) return false;
+            *status = SAI_STATUS_NOT_SUPPORTED;
+            return true;
+        });
+        BpProtectionFsmTest::PostSetUp();
+        macMoveFdbs.clear(); macMoveBridges.clear(); macMoveCreates = macMoveCreateFailures = 0;
+        // The observer fixture restores both APIs.
+        sai_fdb_api->create_fdb_entry = macMoveFdbCreate; sai_fdb_api->remove_fdb_entry = macMoveFdbRemove;
+        sai_bridge_api->create_bridge_port = macMoveBridgeCreate; sai_bridge_api->remove_bridge_port = macMoveBridgeRemove;
+        Port vlan("Vlan1000", Port::VLAN); vlan.m_vlan_info.vlan_id = 1000; vlan.m_vlan_info.vlan_oid = 0x8800;
+        gPortsOrch->setPort(vlan.m_alias, vlan); gPortsOrch->saiOidToAlias[0x8800] = vlan.m_alias;
+        learned = fdb("02:00:00:00:10:01", false);
+        pinned = fdb("02:00:00:00:10:02", true);
+    }
+    void PreTearDown() override
+    {
+        BpProtectionFsmTest::PreTearDown();
+        sai_cap_ut::clearAttrCapabilityOverride();
+    }
+    // An entry FdbOrch holds, and the SAI has, on PortChannel0.
+    FdbEntry fdb(const string &mac, bool pin)
+    {
+        FdbEntry entry; entry.mac = MacAddress(mac); entry.bv_id = 0x8800; entry.port_name = "PortChannel0";
+        FdbData data; data.bridge_port_id = 0xabc; data.type = pin ? "static" : "dynamic";
+        data.origin = pin ? FDB_ORIGIN_PROVISIONED : FDB_ORIGIN_LEARN;
+        data.sai_fdb_type = pin ? SAI_FDB_ENTRY_TYPE_STATIC : SAI_FDB_ENTRY_TYPE_DYNAMIC;
+        data.allow_mac_move = pin;
+        gFdbOrch->m_entries[entry] = data;
+        MacMoveFdb sai; sai.port = 0xabc; sai.type = data.sai_fdb_type; sai.allowMove = pin;
+        macMoveFdbs[{entry.mac.to_string(), entry.bv_id}] = sai;
+        return entry;
+    }
+    MacMoveFdb sai(const FdbEntry &entry) { return macMoveFdbs.at({entry.mac.to_string(), entry.bv_id}); }
+    bool hasSai(const FdbEntry &entry) { return macMoveFdbs.count({entry.mac.to_string(), entry.bv_id}) != 0; }
+    sai_object_id_t tunnelBridgePort()
+    {
+        Port tunnel; return gPortsOrch->getPort("Port_EVPN_10.0.0.2", tunnel) ? tunnel.m_bridge_port_id : SAI_NULL_OBJECT_ID;
+    }
+    void moved(const FdbEntry &entry)
+    {
+        const auto tunnel = tunnelBridgePort(); ASSERT_NE(tunnel, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(sai(entry).port, tunnel); EXPECT_EQ(sai(entry).type, SAI_FDB_ENTRY_TYPE_STATIC);
+        EXPECT_EQ(sai(entry).endpoint, "10.0.0.2"); EXPECT_FALSE(sai(entry).allowMove);
+        // FdbOrch keeps it on the PortChannel.
+        EXPECT_EQ(gFdbOrch->m_entries.at(entry).bridge_port_id, 0xabcu);
+    }
+    void restored()
+    {
+        EXPECT_EQ(sai(learned).port, 0xabcu); EXPECT_EQ(sai(learned).type, SAI_FDB_ENTRY_TYPE_DYNAMIC);
+        EXPECT_TRUE(sai(learned).endpoint.empty()); EXPECT_FALSE(sai(learned).allowMove);
+        EXPECT_EQ(sai(pinned).port, 0xabcu); EXPECT_EQ(sai(pinned).type, SAI_FDB_ENTRY_TYPE_STATIC);
+        EXPECT_TRUE(sai(pinned).endpoint.empty()); EXPECT_TRUE(sai(pinned).allowMove);
+        // The tunnel port the switchover created is gone again.
+        EXPECT_TRUE(macMoveBridges.empty()); EXPECT_EQ(tunnelBridgePort(), SAI_NULL_OBJECT_ID);
+        Port tunnel; EXPECT_FALSE(gPortsOrch->getPort("Port_EVPN_10.0.0.2", tunnel));
+        EXPECT_TRUE(runtime().movedEntries.empty()); EXPECT_EQ(runtime().movedPort, SAI_NULL_OBJECT_ID);
+    }
+};
+
+TEST_F(BpProtectionMacMoveTest, LinkDownMovesTheMacsToThePeerTunnelAndWaitToRestoreMovesThemBack)
+{
+    start(); path("PRIMARY");
+    // Only the group is bound: neither the software mode nor the admin mode is written.
+    EXPECT_EQ(bridgeWrites, (vector<pair<sai_object_id_t, sai_attr_id_t>>{
+        {0xabc, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID}}));
+    EXPECT_EQ(macMoveCreates, 0u); EXPECT_EQ(tunnelBridgePort(), SAI_NULL_OBJECT_ID); EXPECT_TRUE(rmacs.empty());
+
+    link(false); path("PROTECTION");
+    const auto tunnel = tunnelBridgePort(); ASSERT_NE(tunnel, SAI_NULL_OBJECT_ID);
+    const auto &attrs = macMoveBridges.at(tunnel);
+    EXPECT_EQ(attrs.at(SAI_BRIDGE_PORT_ATTR_TYPE).value.s32, SAI_BRIDGE_PORT_TYPE_TUNNEL);
+    EXPECT_EQ(attrs.at(SAI_BRIDGE_PORT_ATTR_TUNNEL_ID).value.oid,
+        m_VxlanTunnelOrch->getVxlanTunnel(builder->m_protectionPeers.at("10.0.0.2").tunnel)->getTunnelId());
+    EXPECT_EQ(attrs.at(SAI_BRIDGE_PORT_ATTR_FDB_LEARNING_MODE).value.s32, SAI_BRIDGE_PORT_FDB_LEARNING_MODE_DISABLE);
+    moved(learned); moved(pinned);
+    EXPECT_EQ(runtime().movedEntries.size(), 2u);
+    const auto creates = macMoveCreates; tick(10000); EXPECT_EQ(macMoveCreates, creates); path("PROTECTION");
+
+    link(true); EXPECT_EQ(wtrStatus(), "WAIT_TO_RESTORE"); moved(learned);
+    tick(5000); path("PRIMARY"); restored();
+    EXPECT_EQ(bridgeWrites.size(), 1u + 1u); // The group, and the tunnel bridge port's admin state at removal.
+}
+
+TEST_F(BpProtectionMacMoveTest, EntriesFdbOrchChangesWhileMovedFollowThePath)
+{
+    start(); link(false); path("PROTECTION");
+    // A MAC FdbOrch adds on the PortChannel goes to the peer too.
+    auto later = fdb("02:00:00:00:10:03", false);
+    FdbUpdate add{later, port(), "dynamic", true, SAI_FDB_ENTRY_TYPE_DYNAMIC};
+    protection->update(SUBJECT_TYPE_FDB_CHANGE, &add);
+    moved(later); EXPECT_EQ(runtime().movedEntries.size(), 3u);
+    // A flush clears only FdbOrch's cache (its notification reaches the observer),
+    // so the moved entry is removed from the tunnel.
+    auto flushed = gFdbOrch->m_entries.at(learned); gFdbOrch->clearFdbEntry(learned, flushed);
+    EXPECT_EQ(gFdbOrch->m_entries.count(learned), 0u); EXPECT_FALSE(hasSai(learned));
+    // FdbOrch reprograms a moved MAC on another port itself.
+    auto elsewhere = gFdbOrch->m_entries.at(later); elsewhere.bridge_port_id = 0xdef;
+    gFdbOrch->m_entries[later] = elsewhere; macMoveFdbs[{later.mac.to_string(), later.bv_id}].port = 0xdef;
+    Port other("Ethernet8", Port::PHY); other.m_bridge_port_id = 0xdef;
+    FdbUpdate reprogrammed{later, other, "dynamic", true, SAI_FDB_ENTRY_TYPE_DYNAMIC};
+    protection->update(SUBJECT_TYPE_FDB_CHANGE, &reprogrammed);
+    EXPECT_EQ(runtime().movedEntries.size(), 1u); EXPECT_EQ(sai(later).port, 0xdefu);
+
+    link(true); tick(5000); path("PRIMARY");
+    EXPECT_FALSE(hasSai(learned)); EXPECT_EQ(sai(later).port, 0xdefu);
+    EXPECT_EQ(sai(pinned).port, 0xabcu); EXPECT_TRUE(sai(pinned).allowMove);
+    EXPECT_TRUE(macMoveBridges.empty()); EXPECT_TRUE(runtime().movedEntries.empty());
+}
+
+TEST_F(BpProtectionMacMoveTest, AFailedMoveRetriesWhatIsLeftAndWithdrawalRestoresBeforeTheGroupIsCleared)
+{
+    start(); macMoveCreateFailures = 1; link(false);
+    EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT"); EXPECT_EQ(runtime().lastReason, "mac_move_failed");
+    EXPECT_FALSE(hasSai(learned)); moved(pinned);
+    const auto creates = macMoveCreates; tick(100); path("PROTECTION");
+    EXPECT_EQ(macMoveCreates, creates + 1); // Only the entry that failed is moved again.
+    moved(learned); moved(pinned);
+
+    readHook = [] { ADD_FAILURE() << "the MAC move switchover reads no protection state"; };
+    apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
+    EXPECT_EQ(refs(), 0u); restored();
+    EXPECT_EQ(bridgeValues[0xabc][SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID].value.oid,
+        SAI_NULL_OBJECT_ID);
+    readHook = {};
 }

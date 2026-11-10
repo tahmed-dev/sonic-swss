@@ -902,6 +902,25 @@ bool VxlanTunnel::createMapperHw(uint8_t mapper_list, tunnel_map_use_t map_src)
     return true;
 }
 
+namespace
+{
+/*
+ * [lab] The 8122X's Cisco SAI 1.18.1 has no SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC.
+ * Without it a protection RMAC is kept in software only, so the protection
+ * member, and the bridge-port protection MAC move, can still come up.
+ */
+bool vxlanTunnelMacSettable()
+{
+    sai_attr_capability_t capability{};
+    const auto status = sai_query_attribute_capability(gSwitchId, SAI_OBJECT_TYPE_TUNNEL,
+        SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC, &capability);
+    if (status == SAI_STATUS_SUCCESS && capability.set_implemented) return true;
+    SWSS_LOG_INFO("The SAI cannot set SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC (status %d); "
+                  "the protection RMAC stays in software", status);
+    return false;
+}
+}
+
 bool VxlanTunnel::setProtectionRmac(uint32_t owner, const MacAddress &mac)
 {
     if (!owner || !active_ || ids_.tunnel_id == SAI_NULL_OBJECT_ID ||
@@ -918,7 +937,8 @@ bool VxlanTunnel::setProtectionRmac(uint32_t owner, const MacAddress &mac)
             return false;
         }
     }
-    if (protection_rmac_users_.empty() || protection_rmac_users_.begin()->second != mac)
+    if ((protection_rmac_users_.empty() || protection_rmac_users_.begin()->second != mac) &&
+        vxlanTunnelMacSettable())
     {
         sai_attribute_t attr{};
         attr.id = SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC;
@@ -944,7 +964,7 @@ bool VxlanTunnel::updateProtectionRmac(const std::set<uint32_t> &owners, const M
         !mac || (mac.getMac()[0] & 1)) return false;
     for (const auto owner : owners)
         if (!protection_rmac_users_.count(owner)) return false;
-    if (protection_rmac_users_.begin()->second != mac)
+    if (protection_rmac_users_.begin()->second != mac && vxlanTunnelMacSettable())
     {
         sai_attribute_t attr{};
         attr.id = SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC;
@@ -967,7 +987,7 @@ bool VxlanTunnel::releaseProtectionRmac(uint32_t owner)
 {
     auto user = protection_rmac_users_.find(owner);
     if (user == protection_rmac_users_.end()) return true;
-    if (protection_rmac_users_.size() == 1)
+    if (protection_rmac_users_.size() == 1 && vxlanTunnelMacSettable())
     {
         sai_attribute_t attr{};
         attr.id = SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC;

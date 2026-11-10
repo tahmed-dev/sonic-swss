@@ -1,5 +1,6 @@
 #include "bpprotorch.h"
 #include "portsorch.h"
+#include "fdborch.h"
 
 namespace
 {
@@ -31,6 +32,8 @@ void BpProtOrch::detachObservers()
     m_fsmTimer->stop();
     m_ports->detach(this);
     m_groups->detach(this);
+    if (m_fdbs) m_fdbs->detach(this);
+    m_fdbs = nullptr;
     m_observersAttached = false;
 }
 
@@ -64,6 +67,11 @@ void BpProtOrch::groupEvent(const L2NhgUpdate &event)
 void BpProtOrch::update(SubjectType type, void *context)
 {
     if (!m_observersAttached || !context) return;
+    if (type == SUBJECT_TYPE_FDB_CHANGE)
+    {
+        macMoveFdbUpdate(*static_cast<FdbUpdate *>(context));
+        return;
+    }
     if (type == SUBJECT_TYPE_L2_NHG_CHANGE)
     {
         groupEvent(*static_cast<L2NhgUpdate *>(context));

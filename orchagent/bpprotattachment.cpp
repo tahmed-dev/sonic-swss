@@ -197,22 +197,29 @@ bool BpProtOrch::clearAttachment(const std::string &ifname, Attachment &attachme
             publishRuntime(ifname, "INCONSISTENT", "bridge_port_incarnation_conflict");
             return false;
         }
-        sai_attribute_t clear{}; clear.id = groupAttr; clear.value.oid = SAI_NULL_OBJECT_ID;
-        auto status = sai_bridge_api->set_bridge_port_attribute(attachment.port, &clear);
-        if (status != SAI_STATUS_ITEM_NOT_FOUND && !result(ifname, attachment, status, "set", &clear, 1)) return false;
-        sai_attribute_t observed[2]{}; observed[0].id = groupAttr; observed[1].id = stateAttr;
-        status = sai_bridge_api->get_bridge_port_attribute(attachment.port, 2, observed);
-        if (status != SAI_STATUS_ITEM_NOT_FOUND && !result(ifname, attachment, status, "get", observed, 2)) return false;
-        if (status == SAI_STATUS_SUCCESS)
-            recordObservation(ifname, attachment,
-                observed[1].value.s32 == SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY ? "PRIMARY" :
-                observed[1].value.s32 == SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION ? "PROTECTION" : "UNKNOWN");
-        if (status != SAI_STATUS_ITEM_NOT_FOUND && (observed[0].value.oid != SAI_NULL_OBJECT_ID ||
-            observed[1].value.s32 != SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE))
+        if (macMoveSwitchover())
         {
-            scheduleCleanupRetry(attachment);
-            publishRuntime(ifname, "INCONSISTENT", "clear_mismatch");
-            return false;
+            if (!clearMacMove(ifname, attachment)) return false;
+        }
+        else
+        {
+            sai_attribute_t clear{}; clear.id = groupAttr; clear.value.oid = SAI_NULL_OBJECT_ID;
+            auto status = sai_bridge_api->set_bridge_port_attribute(attachment.port, &clear);
+            if (status != SAI_STATUS_ITEM_NOT_FOUND && !result(ifname, attachment, status, "set", &clear, 1)) return false;
+            sai_attribute_t observed[2]{}; observed[0].id = groupAttr; observed[1].id = stateAttr;
+            status = sai_bridge_api->get_bridge_port_attribute(attachment.port, 2, observed);
+            if (status != SAI_STATUS_ITEM_NOT_FOUND && !result(ifname, attachment, status, "get", observed, 2)) return false;
+            if (status == SAI_STATUS_SUCCESS)
+                recordObservation(ifname, attachment,
+                    observed[1].value.s32 == SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY ? "PRIMARY" :
+                    observed[1].value.s32 == SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION ? "PROTECTION" : "UNKNOWN");
+            if (status != SAI_STATUS_ITEM_NOT_FOUND && (observed[0].value.oid != SAI_NULL_OBJECT_ID ||
+                observed[1].value.s32 != SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE))
+            {
+                scheduleCleanupRetry(attachment);
+                publishRuntime(ifname, "INCONSISTENT", "clear_mismatch");
+                return false;
+            }
         }
         attachment.observed = attachment.programmed = attachment.lastConfirmedPath = "UNKNOWN";
         m_groups->unrefNhg(attachment.reference);

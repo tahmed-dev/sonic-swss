@@ -1065,6 +1065,25 @@ void FdbOrch::update(SubjectType type, void *cntx)
     return;
 }
 
+std::vector<std::pair<FdbEntry, FdbData>> FdbOrch::getBridgePortEntries(sai_object_id_t bridge_port_id) const
+{
+    std::vector<std::pair<FdbEntry, FdbData>> entries;
+    for (const auto &entry : m_entries)
+    {
+        if (entry.second.bridge_port_id == bridge_port_id)
+            entries.push_back(entry);
+    }
+    return entries;
+}
+
+bool FdbOrch::getFdbData(const FdbEntry &entry, FdbData &data) const
+{
+    auto found = m_entries.find(entry);
+    if (found == m_entries.end()) return false;
+    data = found->second;
+    return true;
+}
+
 bool FdbOrch::getPort(const MacAddress& mac, uint16_t vlan, Port& port)
 {
     SWSS_LOG_ENTER();

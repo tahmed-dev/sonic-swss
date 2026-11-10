@@ -136,6 +136,9 @@ public:
     void update(sai_fdb_event_t, const sai_fdb_entry_t *, sai_object_id_t, const sai_fdb_entry_type_t &);
     void update(SubjectType type, void *cntx);
     bool getPort(const MacAddress&, uint16_t, Port&);
+    // [lab] Bridge-port protection MAC move: the entries on a bridge port, and one entry.
+    std::vector<std::pair<FdbEntry, FdbData>> getBridgePortEntries(sai_object_id_t bridge_port_id) const;
+    bool getFdbData(const FdbEntry &entry, FdbData &data) const;
 
     bool is_fdb_programmed_to_vxlan_tunnel(FdbEntry& entry);
     bool removeFdbEntry(const FdbEntry& entry, FdbOrigin origin=FDB_ORIGIN_PROVISIONED);
