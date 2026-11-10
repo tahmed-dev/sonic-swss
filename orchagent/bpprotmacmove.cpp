@@ -16,9 +16,14 @@
  *
  * The tunnel port is named as EVPN names a remote VTEP's (Port_EVPN_<ip>):
  * do not map an L2VNI towards the peer while the MACs are moved.
+ *
+ * On cisco-8000 the switchover is taken without a query: its syncd keeps the
+ * SAI 1.18 headers its libsai was built with (SAI 1.19 grew sai_attribute_t),
+ * and an attribute it does not know makes it throw.
  */
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -66,14 +71,20 @@ bool BpProtOrch::macMoveSwitchover()
 {
     if (m_macMove < 0)
     {
+        // The Cisco syncd is built with SAI 1.18 headers, the ABI of its libsai, so it
+        // cannot parse a query for this SAI 1.19 attribute: that SAI lacks it anyway.
+        const std::string platform = getenv("platform") ? getenv("platform") : "";
         sai_attr_capability_t capability{};
-        const auto status = sai_query_attribute_capability(gSwitchId, SAI_OBJECT_TYPE_BRIDGE_PORT,
-            SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, &capability);
+        sai_status_t status = SAI_STATUS_NOT_SUPPORTED;
+        if (platform != CISCO_8000_PLATFORM_SUBSTRING)
+            status = sai_query_attribute_capability(gSwitchId, SAI_OBJECT_TYPE_BRIDGE_PORT,
+                SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE, &capability);
         m_macMove = (status != SAI_STATUS_SUCCESS || !capability.set_implemented) ? 1 : 0;
         if (m_macMove)
         {
-            BP_PROT_LOG(SWSS_NOTICE, "event=mac_move_switchover status=%d: the SAI cannot set the protection admin "
-                "mode, so the protection path is selected by moving the protected port's MACs (lab)", status);
+            BP_PROT_LOG(SWSS_NOTICE, "event=mac_move_switchover platform=%s status=%d: the SAI cannot set the "
+                "protection admin mode, so the protection path is selected by moving the protected port's MACs (lab)",
+                platform.c_str(), status);
             if (m_observersAttached && gFdbOrch)
             {
                 m_fdbs = gFdbOrch;

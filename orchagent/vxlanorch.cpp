@@ -907,16 +907,21 @@ namespace
 /*
  * [lab] The 8122X's Cisco SAI 1.18.1 has no SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC.
  * Without it a protection RMAC is kept in software only, so the protection
- * member, and the bridge-port protection MAC move, can still come up.
+ * member, and the bridge-port protection MAC move, can still come up. Its
+ * syncd keeps the SAI 1.18 headers of its libsai and cannot parse a query for
+ * this SAI 1.19 attribute, so cisco-8000 is not asked.
  */
 bool vxlanTunnelMacSettable()
 {
+    const std::string platform = getenv("platform") ? getenv("platform") : "";
     sai_attr_capability_t capability{};
-    const auto status = sai_query_attribute_capability(gSwitchId, SAI_OBJECT_TYPE_TUNNEL,
-        SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC, &capability);
+    sai_status_t status = SAI_STATUS_NOT_SUPPORTED;
+    if (platform != CISCO_8000_PLATFORM_SUBSTRING)
+        status = sai_query_attribute_capability(gSwitchId, SAI_OBJECT_TYPE_TUNNEL,
+            SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC, &capability);
     if (status == SAI_STATUS_SUCCESS && capability.set_implemented) return true;
-    SWSS_LOG_INFO("The SAI cannot set SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC (status %d); "
-                  "the protection RMAC stays in software", status);
+    SWSS_LOG_INFO("The SAI cannot set SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC (platform %s, status %d); "
+                  "the protection RMAC stays in software", platform.c_str(), status);
     return false;
 }
 }

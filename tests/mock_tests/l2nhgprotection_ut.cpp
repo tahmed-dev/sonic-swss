@@ -4133,6 +4133,8 @@ map<pair<string, sai_object_id_t>, MacMoveFdb> macMoveFdbs;
 map<sai_object_id_t, map<sai_attr_id_t, sai_attribute_t>> macMoveBridges;
 sai_object_id_t macMoveBridgeAllocation = 0xb000;
 unsigned macMoveCreates = 0, macMoveCreateFailures = 0;
+// The Cisco syncd cannot parse a query for a SAI 1.19 attribute.
+bool macMoveNoQueries = false;
 pair<string, sai_object_id_t> macMoveFdbKey(const sai_fdb_entry_t *entry)
 {
     return {MacAddress(entry->mac_address).to_string(), entry->bv_id};
@@ -4189,6 +4191,7 @@ protected:
             sai_attr_capability_t *, sai_status_t *status) {
             if (!(type == SAI_OBJECT_TYPE_BRIDGE_PORT && id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE) &&
                 !(type == SAI_OBJECT_TYPE_TUNNEL && id == SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC)) return false;
+            if (macMoveNoQueries) ADD_FAILURE() << "queried SAI 1.19 attribute " << id << " of object type " << type;
             *status = SAI_STATUS_NOT_SUPPORTED;
             return true;
         });
@@ -4312,4 +4315,36 @@ TEST_F(BpProtectionMacMoveTest, AFailedMoveRetriesWhatIsLeftAndWithdrawalRestore
     EXPECT_EQ(bridgeValues[0xabc][SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID].value.oid,
         SAI_NULL_OBJECT_ID);
     readHook = {};
+}
+
+// [lab] cisco-8000 takes the switchover, and keeps the RMAC in software, without
+// querying the SAI 1.19 attributes its syncd cannot parse.
+class BpProtectionMacMoveCiscoTest : public BpProtectionMacMoveTest
+{
+protected:
+    string savedPlatform;
+    bool hadPlatform = false;
+    void PostSetUp() override
+    {
+        const char *platform = getenv("platform");
+        hadPlatform = platform != nullptr;
+        if (platform) savedPlatform = platform;
+        setenv("platform", CISCO_8000_PLATFORM_SUBSTRING, 1);
+        macMoveNoQueries = true;
+        BpProtectionMacMoveTest::PostSetUp();
+    }
+    void PreTearDown() override
+    {
+        BpProtectionMacMoveTest::PreTearDown();
+        macMoveNoQueries = false;
+        if (hadPlatform) setenv("platform", savedPlatform.c_str(), 1);
+        else unsetenv("platform");
+    }
+};
+
+TEST_F(BpProtectionMacMoveCiscoTest, TheSwitchoverQueriesNoSai119Attribute)
+{
+    start(); path("PRIMARY"); EXPECT_TRUE(rmacs.empty());
+    link(false); path("PROTECTION"); moved(learned); moved(pinned);
+    link(true); tick(5000); path("PRIMARY"); restored();
 }
