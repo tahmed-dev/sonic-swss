@@ -65,6 +65,38 @@ sai_fdb_entry_t macMoveKey(const FdbEntry &entry)
     fdb.bv_id = entry.bv_id;
     return fdb;
 }
+
+bool macMoveUnsupported(sai_status_t status)
+{
+    return status == SAI_STATUS_NOT_SUPPORTED || status == SAI_STATUS_NOT_IMPLEMENTED ||
+        (status <= SAI_STATUS_ATTR_NOT_SUPPORTED_0 && status >= SAI_STATUS_ATTR_NOT_SUPPORTED_MAX) ||
+        (status <= SAI_STATUS_ATTR_NOT_IMPLEMENTED_0 && status >= SAI_STATUS_ATTR_NOT_IMPLEMENTED_MAX);
+}
+}
+
+// The protection group is bound only where the SAI implements the binding; the
+// MAC move needs only the group's peer (Cisco SAI 1.18.1 rejects the binding).
+bool BpProtOrch::macMoveSetGroup(sai_object_id_t port, sai_object_id_t group, sai_status_t &status)
+{
+    if (m_macMoveGroup == 0)
+    {
+        status = SAI_STATUS_SUCCESS;
+        return true;
+    }
+    sai_attribute_t attr{};
+    attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+    attr.value.oid = group;
+    status = sai_bridge_api->set_bridge_port_attribute(port, &attr);
+    if (macMoveUnsupported(status))
+    {
+        BP_PROT_LOG(SWSS_NOTICE, "event=mac_move_group_unsupported status=%d: the SAI cannot bind a protection "
+            "group to a bridge port, so the MACs are moved without it (lab)", status);
+        m_macMoveGroup = 0;
+        status = SAI_STATUS_SUCCESS;
+        return true;
+    }
+    if (status == SAI_STATUS_SUCCESS) m_macMoveGroup = 1;
+    return status == SAI_STATUS_SUCCESS;
 }
 
 bool BpProtOrch::macMoveSwitchover()
@@ -300,15 +332,11 @@ bool BpProtOrch::reconcileMacMove(const std::string &ifname, Attachment &attachm
         return false;
     }
 
-    // Bind the protection group: the one protection attribute the SAI implements.
+    // Bind the protection group: the one protection attribute the SAI may implement.
     sai_status_t written = SAI_STATUS_SUCCESS;
     if (attaching || attachment.repairAttributes)
     {
-        sai_attribute_t attr{};
-        attr.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
-        attr.value.oid = group;
-        written = sai_bridge_api->set_bridge_port_attribute(attachment.port, &attr);
-        if (terminalResult(ifname, attachment, written, "set", &attr, 1, false, attaching)) return false;
+        macMoveSetGroup(attachment.port, group, written);
         attachment.repairAttributes = written != SAI_STATUS_SUCCESS;
     }
 
@@ -341,11 +369,14 @@ bool BpProtOrch::clearMacMove(const std::string &ifname, Attachment &attachment)
         publishRuntime(ifname, "INCONSISTENT", "mac_move_restore_failed");
         return false;
     }
-    sai_attribute_t clear{};
-    clear.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
-    clear.value.oid = SAI_NULL_OBJECT_ID;
-    const auto status = sai_bridge_api->set_bridge_port_attribute(attachment.port, &clear);
-    if (status != SAI_STATUS_ITEM_NOT_FOUND && !result(ifname, attachment, status, "set", &clear, 1)) return false;
+    sai_status_t status = SAI_STATUS_SUCCESS;
+    if (!macMoveSetGroup(attachment.port, SAI_NULL_OBJECT_ID, status) && status != SAI_STATUS_ITEM_NOT_FOUND)
+    {
+        sai_attribute_t clear{};
+        clear.id = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+        clear.value.oid = SAI_NULL_OBJECT_ID;
+        if (!result(ifname, attachment, status, "set", &clear, 1)) return false;
+    }
     macMoveReleasePorts();
     return true;
 }

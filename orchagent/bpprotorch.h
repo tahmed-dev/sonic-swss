@@ -167,9 +167,11 @@ private:
         bool createdBridgePort = false;
     };
     int m_macMove = -1;
+    int m_macMoveGroup = -1; // whether the SAI can bind a protection group to a bridge port
     Subject *m_fdbs = nullptr; // FdbOrch, observed while MACs may be moved
     std::map<std::string, MacMovePort> m_macMovePorts;
     bool macMoveSwitchover();
+    bool macMoveSetGroup(sai_object_id_t port, sai_object_id_t group, sai_status_t &status);
     bool reconcileMacMove(const std::string &ifname, Attachment &attachment, sai_object_id_t group, bool attaching);
     bool clearMacMove(const std::string &ifname, Attachment &attachment);
     bool macMoveTo(const std::string &ifname, Attachment &attachment, int32_t selected);

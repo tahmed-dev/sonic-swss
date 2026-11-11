@@ -4348,3 +4348,18 @@ TEST_F(BpProtectionMacMoveCiscoTest, TheSwitchoverQueriesNoSai119Attribute)
     link(false); path("PROTECTION"); moved(learned); moved(pinned);
     link(true); tick(5000); path("PRIMARY"); restored();
 }
+
+TEST_F(BpProtectionMacMoveCiscoTest, AGroupBindingTheSaiRejectsIsSkippedAndTheMacsStillMove)
+{
+    // Cisco SAI 1.18.1 has the attribute but answers ATTR_NOT_SUPPORTED_0.
+    bridgeFault = "group"; bridgeStatus = SAI_STATUS_ATTR_NOT_SUPPORTED_0;
+    start(); path("PRIMARY"); EXPECT_FALSE(runtime().blocked);
+    EXPECT_EQ(bridgeWrites, (vector<pair<sai_object_id_t, sai_attr_id_t>>{
+        {0xabc, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID}}));
+    link(false); path("PROTECTION"); moved(learned); moved(pinned);
+    link(true); tick(5000); path("PRIMARY"); restored();
+    // Known unsupported: never written again, and nothing to clear.
+    apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
+    EXPECT_EQ(refs(), 0u); EXPECT_EQ(bridgeWrites.size(), 1u + 1u); // + the tunnel bridge port's admin state
+    EXPECT_NE(runtime().lastReason, "sai_unsupported");
+}
