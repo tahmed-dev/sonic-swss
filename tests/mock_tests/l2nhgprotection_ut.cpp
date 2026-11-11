@@ -4135,6 +4135,8 @@ sai_object_id_t macMoveBridgeAllocation = 0xb000;
 unsigned macMoveCreates = 0, macMoveCreateFailures = 0;
 // The Cisco syncd cannot parse a query for a SAI 1.19 attribute.
 bool macMoveNoQueries = false;
+// MACs the SAI refuses on a tunnel bridge port, as Cisco's SDK does those routed neighbors use.
+set<string> macMoveRefused;
 pair<string, sai_object_id_t> macMoveFdbKey(const sai_fdb_entry_t *entry)
 {
     return {MacAddress(entry->mac_address).to_string(), entry->bv_id};
@@ -4157,6 +4159,8 @@ sai_status_t macMoveFdbCreate(const sai_fdb_entry_t *entry, uint32_t count, cons
             fdb.endpoint = IpAddress(attrs[i].value.ipaddr.addr.ip4).to_string();
         else if (attrs[i].id == SAI_FDB_ENTRY_ATTR_ALLOW_MAC_MOVE) fdb.allowMove = attrs[i].value.booldata;
     }
+    if (macMoveBridges.count(fdb.port) && macMoveRefused.count(macMoveFdbKey(entry).first))
+        return SAI_STATUS_NOT_IMPLEMENTED;
     macMoveFdbs[macMoveFdbKey(entry)] = fdb;
     return SAI_STATUS_SUCCESS;
 }
@@ -4197,6 +4201,7 @@ protected:
         });
         BpProtectionFsmTest::PostSetUp();
         macMoveFdbs.clear(); macMoveBridges.clear(); macMoveCreates = macMoveCreateFailures = 0;
+        macMoveRefused.clear();
         // The observer fixture restores both APIs.
         sai_fdb_api->create_fdb_entry = macMoveFdbCreate; sai_fdb_api->remove_fdb_entry = macMoveFdbRemove;
         sai_bridge_api->create_bridge_port = macMoveBridgeCreate; sai_bridge_api->remove_bridge_port = macMoveBridgeRemove;
@@ -4362,4 +4367,38 @@ TEST_F(BpProtectionMacMoveCiscoTest, AGroupBindingTheSaiRejectsIsSkippedAndTheMa
     apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
     EXPECT_EQ(refs(), 0u); EXPECT_EQ(bridgeWrites.size(), 1u + 1u); // + the tunnel bridge port's admin state
     EXPECT_NE(runtime().lastReason, "sai_unsupported");
+}
+
+TEST_F(BpProtectionMacMoveTest, AMacTheSaiCannotTakeToTheTunnelStaysOnThePortForTheDetour)
+{
+    macMoveRefused.insert(learned.mac.to_string());
+    vector<FdbFlushUpdate> flushes;
+    PortListener listener;
+    listener.action = [&](SubjectType type, void *context) {
+        if (type == SUBJECT_TYPE_FDB_FLUSH_CHANGE) flushes.push_back(*static_cast<FdbFlushUpdate *>(context));
+    };
+    gFdbOrch->attach(&listener);
+    start(); path("PRIMARY");
+
+    // The switchover completes without the refused MAC, which stays on the port as it was.
+    link(false); path("PROTECTION"); moved(pinned);
+    EXPECT_EQ(sai(learned).port, 0xabcu); EXPECT_EQ(sai(learned).type, SAI_FDB_ENTRY_TYPE_DYNAMIC);
+    EXPECT_TRUE(sai(learned).endpoint.empty()); EXPECT_EQ(runtime().keptEntries.size(), 1u);
+    // FdbOrch's flush observers (the EVPN-MH detour) get it, once, with the port down.
+    ASSERT_EQ(flushes.size(), 1u); ASSERT_EQ(flushes[0].entries.size(), 1u);
+    EXPECT_EQ(flushes[0].entries[0].mac, learned.mac); EXPECT_EQ(flushes[0].entries[0].bv_id, learned.bv_id);
+    EXPECT_EQ(flushes[0].port.m_alias, "PortChannel0");
+    EXPECT_EQ(flushes[0].port.m_oper_status, SAI_PORT_OPER_STATUS_DOWN);
+    // Not tried again.
+    const auto creates = macMoveCreates; tick(10000); path("PROTECTION");
+    EXPECT_EQ(macMoveCreates, creates); EXPECT_EQ(flushes.size(), 1u);
+
+    // A flap during wait-to-restore hands it to the detour again.
+    link(true); EXPECT_EQ(wtrStatus(), "WAIT_TO_RESTORE"); EXPECT_EQ(flushes.size(), 1u);
+    link(false); path("PROTECTION"); ASSERT_EQ(flushes.size(), 2u);
+    EXPECT_EQ(flushes[1].entries[0].mac, learned.mac);
+
+    link(true); tick(5000); path("PRIMARY"); restored();
+    EXPECT_TRUE(runtime().keptEntries.empty()); EXPECT_EQ(flushes.size(), 2u);
+    gFdbOrch->detach(&listener);
 }

@@ -1084,6 +1084,21 @@ bool FdbOrch::getFdbData(const FdbEntry &entry, FdbData &data) const
     return true;
 }
 
+void FdbOrch::notifyFlushEntries(const Port &port, const std::vector<FdbEntry> &entries)
+{
+    if (entries.empty()) return;
+    FdbFlushUpdate update;
+    update.port = port;
+    for (const auto &entry : entries)
+    {
+        FdbEntry flushed;
+        flushed.mac = entry.mac;
+        flushed.bv_id = entry.bv_id;
+        update.entries.push_back(flushed);
+    }
+    notify(SUBJECT_TYPE_FDB_FLUSH_CHANGE, &update);
+}
+
 bool FdbOrch::getPort(const MacAddress& mac, uint16_t vlan, Port& port)
 {
     SWSS_LOG_ENTER();

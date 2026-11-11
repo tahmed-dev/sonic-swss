@@ -117,6 +117,10 @@ private:
         sai_object_id_t movedPort = SAI_NULL_OBJECT_ID;
         std::string movedPeer;
         std::set<std::pair<swss::MacAddress, sai_object_id_t>> movedEntries;
+        // Entries the SAI could not take to the tunnel, kept on the port for the
+        // EVPN-MH detour, and those handed to it since the port went down.
+        std::set<std::pair<swss::MacAddress, sai_object_id_t>> keptEntries;
+        std::set<std::pair<swss::MacAddress, sai_object_id_t>> detouredEntries;
     };
     void initializeFsmTimer();
     static uint64_t monotonicMs();
@@ -177,8 +181,11 @@ private:
     bool macMoveTo(const std::string &ifname, Attachment &attachment, int32_t selected);
     bool macMovePeerPort(uint32_t nhgId, std::string &peer, sai_object_id_t &bridgePort);
     bool macMovePeerCurrent(const std::string &ifname, const Attachment &attachment);
-    bool macMoveEntry(const FdbEntry &entry, const FdbData &data, sai_object_id_t bridgePort,
+    sai_status_t macMoveEntry(const FdbEntry &entry, const FdbData &data, sai_object_id_t bridgePort,
         const std::string &peer);
+    bool macMoveKeep(const std::string &ifname, Attachment &attachment, const FdbEntry &entry,
+        const FdbData &data, sai_status_t status);
+    void macMoveDetour(const std::string &ifname, Attachment &attachment);
     bool macMoveRemove(const FdbEntry &entry);
     void macMoveFdbUpdate(const FdbUpdate &update);
     void macMoveReleasePorts();

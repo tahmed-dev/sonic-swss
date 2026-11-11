@@ -139,6 +139,9 @@ public:
     // [lab] Bridge-port protection MAC move: the entries on a bridge port, and one entry.
     std::vector<std::pair<FdbEntry, FdbData>> getBridgePortEntries(sai_object_id_t bridge_port_id) const;
     bool getFdbData(const FdbEntry &entry, FdbData &data) const;
+    // [lab] ...and the port's entries the move left on it, to its flush observers (the
+    // EVPN-MH detour), as a flush of the port would.
+    void notifyFlushEntries(const Port &port, const std::vector<FdbEntry> &entries);
 
     bool is_fdb_programmed_to_vxlan_tunnel(FdbEntry& entry);
     bool removeFdbEntry(const FdbEntry& entry, FdbOrigin origin=FDB_ORIGIN_PROVISIONED);

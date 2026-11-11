@@ -14,6 +14,11 @@
  * entries are tracked, so one FdbOrch flushes while they are moved is removed
  * from the tunnel, and one it reprograms elsewhere is left to it.
  *
+ * An entry the SAI cannot take to the tunnel is put back on the PortChannel
+ * and kept there: Cisco's SDK cannot move a MAC that routed neighbors use onto
+ * a VXLAN port. While the port is down, its hosts are left to the EVPN-MH
+ * detour, which starts from FdbOrch's flush notification for the MAC.
+ *
  * The tunnel port is named as EVPN names a remote VTEP's (Port_EVPN_<ip>):
  * do not map an L2VNI towards the peer while the MACs are moved.
  *
@@ -161,7 +166,7 @@ bool BpProtOrch::macMovePeerCurrent(const std::string &ifname, const Attachment 
         m_groups->getProtectionPeer(binding->second, peer, tunnelName) && peer == attachment.movedPeer;
 }
 
-bool BpProtOrch::macMoveEntry(const FdbEntry &entry, const FdbData &data, sai_object_id_t bridgePort,
+sai_status_t BpProtOrch::macMoveEntry(const FdbEntry &entry, const FdbData &data, sai_object_id_t bridgePort,
     const std::string &peer)
 {
     const auto fdb = macMoveKey(entry);
@@ -203,12 +208,16 @@ bool BpProtOrch::macMoveEntry(const FdbEntry &entry, const FdbData &data, sai_ob
     status = sai_fdb_api->create_fdb_entry(&fdb, static_cast<uint32_t>(attrs.size()), attrs.data());
     if (status != SAI_STATUS_SUCCESS)
     {
-        BP_PROT_LOG(SWSS_ERROR, "event=mac_move_create_failed mac=%s bv_id=0x%" PRIx64 " to=0x%" PRIx64
-            " peer=%s status=%d", entry.mac.to_string().c_str(), entry.bv_id, bridgePort,
-            peer.empty() ? "-" : peer.c_str(), status);
-        return false;
+        // A refusal to take the MAC to the tunnel is expected; macMoveKeep() reports it.
+        if (!peer.empty() && macMoveUnsupported(status))
+            BP_PROT_LOG(SWSS_INFO, "event=mac_move_create_failed mac=%s bv_id=0x%" PRIx64 " to=0x%" PRIx64
+                " peer=%s status=%d", entry.mac.to_string().c_str(), entry.bv_id, bridgePort, peer.c_str(), status);
+        else
+            BP_PROT_LOG(SWSS_ERROR, "event=mac_move_create_failed mac=%s bv_id=0x%" PRIx64 " to=0x%" PRIx64
+                " peer=%s status=%d", entry.mac.to_string().c_str(), entry.bv_id, bridgePort,
+                peer.empty() ? "-" : peer.c_str(), status);
     }
-    return true;
+    return status;
 }
 
 bool BpProtOrch::macMoveRemove(const FdbEntry &entry)
@@ -219,6 +228,49 @@ bool BpProtOrch::macMoveRemove(const FdbEntry &entry)
     BP_PROT_LOG(SWSS_ERROR, "event=mac_move_remove_failed mac=%s bv_id=0x%" PRIx64 " status=%d",
         entry.mac.to_string().c_str(), entry.bv_id, status);
     return false;
+}
+
+// The SAI cannot take the MAC to the tunnel: Cisco's SDK cannot move a MAC that
+// routed neighbors use onto a VXLAN port. Put it back on the PortChannel as it
+// was; while the port is down, the EVPN-MH detour carries its hosts.
+bool BpProtOrch::macMoveKeep(const std::string &ifname, Attachment &attachment, const FdbEntry &entry,
+    const FdbData &data, sai_status_t status)
+{
+    if (!macMoveUnsupported(status) || macMoveEntry(entry, data, attachment.port, "") != SAI_STATUS_SUCCESS)
+        return false;
+    const auto key = std::make_pair(entry.mac, entry.bv_id);
+    attachment.movedEntries.erase(key);
+    if (attachment.keptEntries.insert(key).second)
+        BP_PROT_LOG(SWSS_NOTICE, "event=mac_move_unsupported ifname=%s mac=%s bv_id=0x%" PRIx64 " status=%d: "
+            "kept on the port for the EVPN-MH detour (lab)", ifname.c_str(), entry.mac.to_string().c_str(),
+            entry.bv_id, status);
+    return true;
+}
+
+// Hand the kept entries to FdbOrch's flush observers while the port is down,
+// once per down period: the EVPN-MH detour of their hosts starts from that, as
+// it would from the port's flush, which bridge-port protection suppresses.
+void BpProtOrch::macMoveDetour(const std::string &ifname, Attachment &attachment)
+{
+    Port port;
+    if (!gFdbOrch || !m_ports->getPort(ifname, port)) return;
+    if (port.m_oper_status == SAI_PORT_OPER_STATUS_UP)
+    {
+        attachment.detouredEntries.clear();
+        return;
+    }
+    std::vector<FdbEntry> entries;
+    for (const auto &key : attachment.keptEntries)
+    {
+        if (!attachment.detouredEntries.insert(key).second) continue;
+        FdbEntry entry;
+        entry.mac = key.first;
+        entry.bv_id = key.second;
+        entries.push_back(entry);
+    }
+    if (entries.empty()) return;
+    BP_PROT_LOG(SWSS_NOTICE, "event=mac_move_detour ifname=%s macs=%zu", ifname.c_str(), entries.size());
+    gFdbOrch->notifyFlushEntries(port, entries);
 }
 
 bool BpProtOrch::macMoveTo(const std::string &ifname, Attachment &attachment, int32_t selected)
@@ -242,27 +294,45 @@ bool BpProtOrch::macMoveTo(const std::string &ifname, Attachment &attachment, in
     }
     else if (!attachment.movedPort && attachment.movedEntries.empty())
     {
+        attachment.keptEntries.clear();
+        attachment.detouredEntries.clear();
         return true;
     }
 
     // FdbOrch keeps every entry on the PortChannel's bridge port, wherever it was moved.
-    unsigned moved = 0, failed = 0;
+    unsigned moved = 0, kept = 0, failed = 0;
     auto unseen = attachment.movedEntries;
+    auto unseenKept = attachment.keptEntries;
     for (const auto &entry : gFdbOrch->getBridgePortEntries(attachment.port))
     {
         const auto key = std::make_pair(entry.first.mac, entry.first.bv_id);
         unseen.erase(key);
+        unseenKept.erase(key);
+        // Kept on the port: the SAI cannot take it to the tunnel.
+        if (attachment.keptEntries.count(key)) continue;
         // A retried pass to the same peer leaves the entries already there alone.
         if (sameTarget && attachment.movedEntries.count(key)) continue;
-        if (!macMoveEntry(entry.first, entry.second, target, peer))
+        const auto status = macMoveEntry(entry.first, entry.second, target, peer);
+        if (status == SAI_STATUS_SUCCESS)
         {
-            ++failed;
-            attachment.movedEntries.erase(key);
+            ++moved;
+            if (peer.empty()) attachment.movedEntries.erase(key);
+            else attachment.movedEntries.insert(key);
             continue;
         }
-        ++moved;
-        if (peer.empty()) attachment.movedEntries.erase(key);
-        else attachment.movedEntries.insert(key);
+        if (!peer.empty() && macMoveKeep(ifname, attachment, entry.first, entry.second, status))
+        {
+            ++kept;
+            continue;
+        }
+        ++failed;
+        attachment.movedEntries.erase(key);
+    }
+    // A kept entry FdbOrch no longer holds here is FdbOrch's alone.
+    for (const auto &key : unseenKept)
+    {
+        attachment.keptEntries.erase(key);
+        attachment.detouredEntries.erase(key);
     }
     // A moved entry FdbOrch no longer holds here: it owns one it reprogrammed
     // elsewhere, and one it forgot without telling us is removed.
@@ -279,13 +349,16 @@ bool BpProtOrch::macMoveTo(const std::string &ifname, Attachment &attachment, in
         }
         attachment.movedEntries.erase(key);
     }
-    BP_PROT_LOG(SWSS_NOTICE, "event=mac_move ifname=%s path=%s peer=%s moved=%u failed=%u", ifname.c_str(),
-        macMovePathName(selected), peer.empty() ? "-" : peer.c_str(), moved, failed);
+    BP_PROT_LOG(SWSS_NOTICE, "event=mac_move ifname=%s path=%s peer=%s moved=%u kept=%u failed=%u",
+        ifname.c_str(), macMovePathName(selected), peer.empty() ? "-" : peer.c_str(), moved, kept, failed);
+    if (!peer.empty()) macMoveDetour(ifname, attachment);
     if (failed) return false;
     if (peer.empty())
     {
         attachment.movedPort = SAI_NULL_OBJECT_ID;
         attachment.movedPeer.clear();
+        attachment.keptEntries.clear();
+        attachment.detouredEntries.clear();
     }
     macMoveReleasePorts();
     return true;
@@ -385,11 +458,21 @@ void BpProtOrch::macMoveFdbUpdate(const FdbUpdate &update)
 {
     if (m_macMove != 1 || !gFdbOrch) return;
     const auto key = std::make_pair(update.entry.mac, update.entry.bv_id);
-    for (auto &held : m_attachments)
+    FdbData data;
+    const bool held = update.add && gFdbOrch->getFdbData(update.entry, data);
+    for (auto &entry : m_attachments)
     {
-        auto &attachment = held.second;
+        auto &attachment = entry.second;
+        // A kept entry is FdbOrch's as it was; it is forgotten here once FdbOrch
+        // removes it or writes it elsewhere.
+        if (attachment.keptEntries.count(key))
+        {
+            if (held && data.bridge_port_id == attachment.port) return;
+            attachment.keptEntries.erase(key);
+            attachment.detouredEntries.erase(key);
+            continue;
+        }
         if (!attachment.movedEntries.count(key)) continue;
-        FdbData data;
         if (!update.add)
         {
             // A flush notification (no port) only clears FdbOrch's cache, so the
@@ -404,7 +487,7 @@ void BpProtOrch::macMoveFdbUpdate(const FdbUpdate &update)
             attachment.movedEntries.erase(key);
             return;
         }
-        if (gFdbOrch->getFdbData(update.entry, data) && data.bridge_port_id != attachment.port)
+        if (held && data.bridge_port_id != attachment.port)
             attachment.movedEntries.erase(key); // FdbOrch has reprogrammed it elsewhere.
         break;
     }
@@ -414,11 +497,16 @@ void BpProtOrch::macMoveFdbUpdate(const FdbUpdate &update)
     auto found = m_attachments.find(update.port.m_alias);
     if (found == m_attachments.end() || !found->second.movedPort) return;
     auto &attachment = found->second;
-    FdbData data;
-    if (!gFdbOrch->getFdbData(update.entry, data) || data.bridge_port_id != attachment.port) return;
-    if (macMoveEntry(update.entry, data, attachment.movedPort, attachment.movedPeer))
+    if (!held || data.bridge_port_id != attachment.port) return;
+    const auto status = macMoveEntry(update.entry, data, attachment.movedPort, attachment.movedPeer);
+    if (status == SAI_STATUS_SUCCESS)
     {
         attachment.movedEntries.insert(key);
+        return;
+    }
+    if (macMoveKeep(update.port.m_alias, attachment, update.entry, data, status))
+    {
+        macMoveDetour(update.port.m_alias, attachment);
         return;
     }
     // Moving the whole port again on the next pass retries it.

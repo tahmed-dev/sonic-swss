@@ -256,9 +256,13 @@ bool BpProtOrch::reconcileProgramming(const std::string &ifname, Attachment &att
 void BpProtOrch::reconcilePath(const std::string &ifname, Attachment &attachment, sai_object_id_t group,
     bool pendingReplacement)
 {
-    if (macMoveSwitchover() && attachment.selected == SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION &&
-        !macMovePeerCurrent(ifname, attachment))
-        attachment.pathPending = true;
+    if (macMoveSwitchover())
+    {
+        macMoveDetour(ifname, attachment);
+        if (attachment.selected == SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION &&
+            !macMovePeerCurrent(ifname, attachment))
+            attachment.pathPending = true;
+    }
     if (!attachment.pathPending)
     {
         publishRuntime(ifname, pendingReplacement ? "INCONSISTENT" : "STEADY",
