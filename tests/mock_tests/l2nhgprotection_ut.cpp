@@ -24,6 +24,10 @@
 #include "mock_sai_capability_wrap.h"
 #include "mock_table.h"
 #include "saimetadatautils.h"
+#include "sai_serialize.h"
+#include "json.h"
+
+extern redisReply *mockReply;
 
 extern Directory<Orch*> gDirectory;
 extern RouteOrch *gRouteOrch;
@@ -4401,4 +4405,55 @@ TEST_F(BpProtectionMacMoveTest, AMacTheSaiCannotTakeToTheTunnelStaysOnThePortFor
     link(true); tick(5000); path("PRIMARY"); restored();
     EXPECT_TRUE(runtime().keptEntries.empty()); EXPECT_EQ(flushes.size(), 2u);
     gFdbOrch->detach(&listener);
+}
+
+/* The SAI reports a switchover: software mode records the path in STATE_DB, without following it */
+TEST_F(BpProtectionFsmTest, HwSwitchoverNotificationIsRecorded)
+{
+    sai_cap_ut::AttrCapabilityOverrideGuard supported([](sai_object_type_t type, sai_attr_id_t id,
+        sai_attr_capability_t *cap, sai_status_t *status) {
+        if (type != SAI_OBJECT_TYPE_SWITCH || id != SAI_SWITCH_ATTR_BRIDGE_PORT_HW_PROTECTION_SWITCHOVER_NOTIFY)
+            return false;
+        cap->set_implemented = true; *status = SAI_STATUS_SUCCESS; return true;
+    });
+    protection.reset(new BpProtOrch(m_config_db.get(),m_state_db.get(),m_app_db.get(),gPortsOrch,builder.get()));
+    protection->m_now = [&]{ return now; };
+    ASSERT_NE(protection->m_switchoverConsumer, nullptr);
+    start("AUTO", false); path("PRIMARY");
+    // As PortsOrch records a bridge port it creates
+    const auto bridgePort = port().m_bridge_port_id;
+    gPortsOrch->saiOidToAlias[bridgePort] = "PortChannel0";
+
+    auto notify = [&](sai_object_id_t bridgePort, sai_bridge_port_protection_state_t current) {
+        sai_bridge_port_hw_protection_switchover_notification_data_t event{};
+        event.bridge_port_id = bridgePort;
+        event.previous_state = SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY;
+        event.current_state = current;
+        event.reason = SAI_BRIDGE_PORT_PROTECTION_EVENT_PRIMARY_FAILURE;
+        vector<FieldValueTuple> framed{{SAI_SWITCH_NOTIFICATION_NAME_BRIDGE_PORT_HW_PROTECTION_SWITCHOVER,
+            sai_serialize_bridge_port_hw_protection_switchover_ntf(1, &event)}};
+        const auto msg = swss::JSon::buildJson(framed);
+        mockReply = (redisReply *)calloc(1, sizeof(redisReply));
+        mockReply->type = REDIS_REPLY_ARRAY;
+        mockReply->elements = 3;
+        mockReply->element = (redisReply **)calloc(mockReply->elements, sizeof(redisReply *));
+        mockReply->element[2] = (redisReply *)calloc(1, sizeof(redisReply));
+        mockReply->element[2]->type = REDIS_REPLY_STRING;
+        mockReply->element[2]->str = (char *)calloc(msg.length() + 1, sizeof(char));
+        memcpy(mockReply->element[2]->str, msg.c_str(), msg.length());
+        mockReply->element[2]->len = msg.length();
+        protection->m_switchoverConsumer->readData();
+        free(mockReply->element[2]->str); free(mockReply->element[2]); free(mockReply->element); free(mockReply);
+        mockReply = nullptr;
+        protection->doTask(*protection->m_switchoverConsumer);
+    };
+    notify(0xdead, SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+    path("PRIMARY");
+    notify(bridgePort, SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+    EXPECT_EQ(state().at("protection_state"), "PROTECTION");
+    EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
+    EXPECT_EQ(runtime().programmed, "PRIMARY");
+    notify(bridgePort, SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY);
+    path("PRIMARY");
+    gPortsOrch->saiOidToAlias.erase(bridgePort);
 }

@@ -3,11 +3,13 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 
 #include "orch.h"
 #include "logger.h"
 #include "macaddress.h"
+#include "notificationconsumer.h"
 #include "l2nhgorch.h"
 
 class PortsOrch;
@@ -162,6 +164,14 @@ private:
     std::map<std::string, BpProtEntry> m_entries;
     void publishConfig(const std::string &ifname, const BpProtEntry &entry);
     void doTask(Consumer &consumer) override;
+
+    // The path the SAI reports a bridge port switched to. Software mode only
+    // records it.
+    std::unique_ptr<swss::DBConnector> m_asicDb;
+    swss::NotificationConsumer *m_switchoverConsumer = nullptr; // Owned by its Notifier.
+    void registerSwitchover();
+    void doTask(swss::NotificationConsumer &consumer) override;
+    void switchover(const sai_bridge_port_hw_protection_switchover_notification_data_t &event);
 
     // [lab] MAC move switchover, until the SAI implements the protection
     // admin mode (bpprotmacmove.cpp).

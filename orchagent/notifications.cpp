@@ -80,6 +80,18 @@ void on_twamp_session_event(uint32_t count, sai_twamp_session_event_notification
     }
 }
 
+void on_bridge_port_hw_protection_switchover(uint32_t count, sai_bridge_port_hw_protection_switchover_notification_data_t *data)
+{
+    if (gRedisCommunicationMode == SAI_REDIS_COMMUNICATION_MODE_ZMQ_SYNC)
+    {
+        static thread_local swss::DBConnector db("ASIC_DB", 0);
+        static thread_local swss::NotificationProducer switchoverNotifier(&db, "NOTIFICATIONS");
+        std::string sdata = sai_serialize_bridge_port_hw_protection_switchover_ntf(count, data);
+        std::vector<swss::FieldValueTuple> values;
+        switchoverNotifier.send(SAI_SWITCH_NOTIFICATION_NAME_BRIDGE_PORT_HW_PROTECTION_SWITCHOVER, sdata, values);
+    }
+}
+
 void on_ha_set_event(uint32_t count, sai_ha_set_event_data_t *data)
 {
     if (gRedisCommunicationMode == SAI_REDIS_COMMUNICATION_MODE_ZMQ_SYNC)

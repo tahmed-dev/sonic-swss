@@ -11,6 +11,7 @@ void on_bfd_session_state_change(uint32_t count, sai_bfd_session_state_notificat
 void on_queue_pfc_deadlock(uint32_t count, sai_queue_deadlock_notification_data_t *data);
 
 void on_twamp_session_event(uint32_t count, sai_twamp_session_event_notification_data_t *data);
+void on_bridge_port_hw_protection_switchover(uint32_t count, sai_bridge_port_hw_protection_switchover_notification_data_t *data);
 void on_ha_set_event(uint32_t count, sai_ha_set_event_data_t *data);
 void on_ha_scope_event(uint32_t count, sai_ha_scope_event_data_t *data);
 void on_flow_bulk_get_session_event(sai_object_id_t flow_bulk_session_id, uint32_t count, sai_flow_bulk_get_session_event_data_t *data);

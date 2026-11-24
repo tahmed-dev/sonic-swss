@@ -169,6 +169,7 @@ BpProtOrch::BpProtOrch(DBConnector *configDb, DBConnector *stateDb,
         m_ports->attach(this);
         m_groups->attach(this);
         m_observersAttached = true;
+        registerSwitchover();
     }
 }
 

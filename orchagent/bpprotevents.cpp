@@ -1,6 +1,14 @@
 #include "bpprotorch.h"
 #include "portsorch.h"
 #include "fdborch.h"
+#include "notifier.h"
+#include "notifications.h"
+#include "sai_serialize.h"
+
+#include <cinttypes>
+
+extern sai_object_id_t gSwitchId;
+extern sai_switch_api_t *sai_switch_api;
 
 namespace
 {
@@ -17,6 +25,90 @@ bool samePort(const Port &left, const Port &right)
     return left.m_bridge_port_id == right.m_bridge_port_id &&
         left.m_bridge_port_generation == right.m_bridge_port_generation;
 }
+const char *pathName(sai_bridge_port_protection_state_t state)
+{
+    if (state == SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY) return "PRIMARY";
+    if (state == SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION) return "PROTECTION";
+    return "UNKNOWN";
+}
+const char *reasonName(sai_bridge_port_protection_event_t reason)
+{
+    if (reason == SAI_BRIDGE_PORT_PROTECTION_EVENT_PRIMARY_FAILURE) return "PRIMARY_FAILURE";
+    if (reason == SAI_BRIDGE_PORT_PROTECTION_EVENT_PRIMARY_RECOVERY) return "PRIMARY_RECOVERY";
+    if (reason == SAI_BRIDGE_PORT_PROTECTION_EVENT_SWITCHOVER_FAILED) return "SWITCHOVER_FAILED";
+    return "UNKNOWN";
+}
+}
+
+void BpProtOrch::registerSwitchover()
+{
+    sai_attr_capability_t capability{};
+    if (sai_query_attribute_capability(gSwitchId, SAI_OBJECT_TYPE_SWITCH,
+            SAI_SWITCH_ATTR_BRIDGE_PORT_HW_PROTECTION_SWITCHOVER_NOTIFY, &capability) != SAI_STATUS_SUCCESS ||
+        !capability.set_implemented)
+    {
+        BP_PROT_LOG(SWSS_NOTICE, "event=hw_switchover_notification_unsupported");
+        return;
+    }
+    sai_attribute_t attr;
+    attr.id = SAI_SWITCH_ATTR_BRIDGE_PORT_HW_PROTECTION_SWITCHOVER_NOTIFY;
+    attr.value.ptr = (void *)on_bridge_port_hw_protection_switchover;
+    const auto status = sai_switch_api->set_switch_attribute(gSwitchId, &attr);
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        BP_PROT_LOG(SWSS_ERROR, "event=hw_switchover_notification_register_failed status=%d", status);
+        return;
+    }
+    m_asicDb = std::make_unique<DBConnector>("ASIC_DB", 0);
+    m_switchoverConsumer = new NotificationConsumer(m_asicDb.get(), "NOTIFICATIONS");
+    m_switchoverConsumer->setOpAllowList({SAI_SWITCH_NOTIFICATION_NAME_BRIDGE_PORT_HW_PROTECTION_SWITCHOVER});
+    Orch::addExecutor(new Notifier(m_switchoverConsumer, this, "BRIDGE_PORT_PROTECTION_SWITCHOVER"));
+}
+
+void BpProtOrch::doTask(NotificationConsumer &consumer)
+{
+    std::string op, data;
+    std::vector<FieldValueTuple> values;
+    consumer.pop(op, data, values);
+    if (&consumer != m_switchoverConsumer || op != SAI_SWITCH_NOTIFICATION_NAME_BRIDGE_PORT_HW_PROTECTION_SWITCHOVER)
+        return;
+    uint32_t count = 0;
+    sai_bridge_port_hw_protection_switchover_notification_data_t *events = nullptr;
+    sai_deserialize_bridge_port_hw_protection_switchover_ntf(data, count, &events);
+    for (uint32_t i = 0; i < count; ++i)
+        switchover(events[i]);
+    sai_deserialize_free_bridge_port_hw_protection_switchover_ntf(count, events);
+}
+
+/*
+ * The SAI committed a bridge port to a path. In software mode bpProtOrch selects
+ * the path itself; it records what the SAI reports, as it does a readback.
+ */
+void BpProtOrch::switchover(const sai_bridge_port_hw_protection_switchover_notification_data_t &event)
+{
+    Port port;
+    if (!m_ports || !m_ports->getPortByBridgePortId(event.bridge_port_id, port))
+    {
+        BP_PROT_LOG(SWSS_INFO, "event=hw_switchover_ignored bridge_port=0x%" PRIx64 " reason=unknown_bridge_port",
+            event.bridge_port_id);
+        return;
+    }
+    auto found = m_attachments.find(port.m_alias);
+    if (found == m_attachments.end() || !found->second.active || found->second.port != event.bridge_port_id)
+    {
+        BP_PROT_LOG(SWSS_INFO, "event=hw_switchover_ignored ifname=%s reason=not_attached", port.m_alias.c_str());
+        return;
+    }
+    auto &attachment = found->second;
+    const char *current = pathName(event.current_state);
+    BP_PROT_LOG(SWSS_NOTICE, "event=hw_switchover ifname=%s previous=%s current=%s reason=%s programmed=%s",
+        port.m_alias.c_str(), pathName(event.previous_state), current, reasonName(event.reason),
+        attachment.programmed.c_str());
+    recordObservation(port.m_alias, attachment, current);
+    const bool steady = !attachment.pathPending && !attachment.verificationPending &&
+        attachment.observed == attachment.programmed;
+    publishRuntime(port.m_alias, steady ? "STEADY" : "INCONSISTENT", "hw_switchover",
+        attachment.observed, attachment.programmed);
 }
 
 BpProtOrch::~BpProtOrch()
