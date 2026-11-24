@@ -78,6 +78,7 @@ void BpProtOrch::resetFsm(Attachment &attachment)
     attachment.retryEvent = false;
     attachment.retryAttempts = 0; attachment.retryAt = 0;
     attachment.selected = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
+    attachment.switchedOver = false;
     attachment.observed = attachment.programmed = "UNKNOWN";
 }
 
@@ -99,7 +100,21 @@ void BpProtOrch::evaluatePath(Attachment &attachment, const BpProtEntry &policy,
     else if (policy.adminMode == BpProtAdminMode::PRIMARY)
         target = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
     else if (policy.adminMode == BpProtAdminMode::PROTECTION || !up)
+    {
+        // A qualified failure: the port fails over from PRIMARY while protected
+        if (!up && attachment.active && attachment.selected == SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY)
+            attachment.switchedOver = true;
         target = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION;
+    }
+    else if (!policy.revertive && !attachment.switchedOver)
+    {
+        // Non-revertive holds PROTECTION after a switchover only: a port that has not switched
+        // over, down when protection began, goes PRIMARY once up.
+        target = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
+    }
+    // The operator's PROTECTION is a switchover too: back in AUTO, a non-revertive port stays.
+    if (policy.adminMode == BpProtAdminMode::PROTECTION)
+        attachment.switchedOver = true;
     // WTR measures aggregate link stability; SAI path/health is not an input.
     const bool canRestore = policy.adminMode == BpProtAdminMode::AUTO && up && policy.revertive;
     if (!canRestore)
@@ -123,6 +138,8 @@ void BpProtOrch::evaluatePath(Attachment &attachment, const BpProtEntry &policy,
         }
     }
     attachment.wtrEligible = canRestore;
+    if (target == SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY)
+        attachment.switchedOver = false;
     if (target != attachment.selected)
     {
         attachment.selected = target; attachment.pathPending = true;

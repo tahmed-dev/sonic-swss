@@ -94,6 +94,9 @@ private:
         sai_status_t terminalStatus = SAI_STATUS_SUCCESS;
         int32_t selected = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
         bool inputsKnown = false;
+        // A failure moved the port from PRIMARY while protection was attached. Without one, the
+        // port was on PROTECTION only because it was down when protection began.
+        bool switchedOver = false;
         bool linkUp = false;
         BpProtEntry policy;
         bool wtrRunning = false;

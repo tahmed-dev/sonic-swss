@@ -2792,7 +2792,10 @@ TEST_F(BpProtectionFsmTest, InitialDownAutoRecoveryHonorsRevertiveAndWtrBoundary
         link(true);
         if (!revertive)
         {
-            tick(10000); path("PROTECTION");
+            // It has not switched over: PRIMARY once up, with no wait to restore
+            path("PRIMARY"); EXPECT_EQ(wtrStatus(), "IDLE");
+            // A failure from PRIMARY is a switchover, which non-revertive holds
+            link(false); path("PROTECTION"); link(true); tick(10000); path("PROTECTION");
             EXPECT_EQ(wtrStatus(), "IDLE");
         }
         else if (wtr == 0) path("PRIMARY");
@@ -2869,6 +2872,15 @@ TEST_F(BpProtectionFsmTest, NonRevertiveUpKeepsBackupUntilManualPrimary)
 {
     start("AUTO", false); link(false); link(true); tick(100000); path("PROTECTION");
     policy("PRIMARY", false); path("PRIMARY"); policy("AUTO", false); path("PRIMARY");
+}
+/* After a reload: the port is down when the policy arrives, and up before FRR binds its group */
+TEST_F(BpProtectionFsmTest, NonRevertivePortUpBeforeTheBindingAttachesOnPrimary)
+{
+    link(false); policy("AUTO", false); EXPECT_EQ(desired(), "PROTECTION");
+    link(true); EXPECT_EQ(desired(), "PRIMARY");
+    bind(); path("PRIMARY");
+    // A failure before protection attached was no switchover either
+    apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND); link(false); link(true); bind(); path("PRIMARY");
 }
 TEST_F(BpProtectionFsmTest, ContinuousUpWindowRevertsAtExactDeadline)
 {
