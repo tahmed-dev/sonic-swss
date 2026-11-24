@@ -28,12 +28,14 @@ namespace fdb_syncd_flush_test
     sai_fdb_api_t ut_sai_fdb_api;
     sai_fdb_api_t *pold_sai_fdb_api;
     static int g_sai_flush_call_count = 0;
+    static vector<vector<sai_attribute_t>> g_created_fdb_attrs;
 
     sai_status_t _ut_stub_sai_create_fdb_entry (
         _In_ const sai_fdb_entry_t *fdb_entry,
         _In_ uint32_t attr_count,
         _In_ const sai_attribute_t *attr_list)
     {
+        g_created_fdb_attrs.emplace_back(attr_list, attr_list + attr_count);
         return SAI_STATUS_SUCCESS;
     }
 
@@ -1022,5 +1024,116 @@ namespace fdb_syncd_flush_test
         });
         EXPECT_NE(errors.find("Failed to get port by bridge port ID"), string::npos);
         expectNoFdbState(m_portsOrch.get(), m_fdborch.get());
+    }
+
+    /* EVPN-MH: the control plane pins the learnt MAC on its port too, D -> (C+D) */
+    static FdbEntry pinLearntMacOnEth0(PortsOrch* portsOrch, FdbOrch* fdbOrch, const vector<uint8_t> &mac_addr)
+    {
+        FdbEntry entry;
+        entry.mac = MacAddress(mac_addr.data());
+        entry.bv_id = portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+        entry.port_name = ETH0;
+
+        FdbData pin;
+        pin.type = "static";
+        pin.origin = FDB_ORIGIN_VXLAN_ADVERTIZED;
+        pin.dest_type = FdbDest::IFNAME;
+        pin.dest_value = ETH0;
+        EXPECT_TRUE(fdbOrch->addFdbEntry(entry, ETH0, pin));
+        EXPECT_EQ(fdbOrch->m_entries[entry].type, "dynamic_control_learn");
+        EXPECT_EQ(fdbOrch->m_entries[entry].origin, FDB_ORIGIN_LEARN);
+        return entry;
+    }
+
+    static void flushEth0(PortsOrch* portsOrch, FdbOrch* fdbOrch, sai_object_id_t bv_id)
+    {
+        for (auto &it : fdbOrch->m_entries)
+        {
+            it.second.is_flush_pending = true;
+        }
+        vector<uint8_t> flush_mac_addr = {0, 0, 0, 0, 0, 0};
+        triggerUpdate(fdbOrch, SAI_FDB_EVENT_FLUSHED, flush_mac_addr, portsOrch->m_portList[ETH0].m_bridge_port_id, bv_id);
+    }
+
+    /* The control plane's MAC, programmed static on Ethernet0, as addFdbEntry() does */
+    static void expectControlPlaneEntry(PortsOrch* portsOrch, FdbOrch* fdbOrch, const FdbEntry &entry)
+    {
+        ASSERT_EQ(fdbOrch->m_entries.count(entry), 1u);
+        const auto &data = fdbOrch->m_entries[entry];
+        EXPECT_EQ(data.type, "dynamic");
+        EXPECT_EQ(data.origin, FDB_ORIGIN_VXLAN_ADVERTIZED);
+        EXPECT_EQ(data.sai_fdb_type, SAI_FDB_ENTRY_TYPE_STATIC);
+        EXPECT_TRUE(data.allow_mac_move);
+        EXPECT_EQ(portsOrch->m_portList[VLAN40].m_fdb_count, 1);
+        EXPECT_EQ(portsOrch->m_portList[ETH0].m_fdb_count, 1);
+
+        ASSERT_EQ(g_created_fdb_attrs.size(), 1u);
+        map<sai_attr_id_t, sai_attribute_value_t> attrs;
+        for (const auto &attr : g_created_fdb_attrs[0])
+        {
+            attrs[attr.id] = attr.value;
+        }
+        EXPECT_EQ(attrs[SAI_FDB_ENTRY_ATTR_TYPE].s32, SAI_FDB_ENTRY_TYPE_STATIC);
+        EXPECT_TRUE(attrs[SAI_FDB_ENTRY_ATTR_ALLOW_MAC_MOVE].booldata);
+        EXPECT_EQ(attrs[SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID].oid, portsOrch->m_portList[ETH0].m_bridge_port_id);
+
+        string port;
+        EXPECT_FALSE(fdbOrch->m_fdbStateTable.hget("Vlan40:7c:fe:90:12:22:ec", "port", port));
+    }
+
+    /* A flush takes the learnt half of a C+D MAC: the control plane's stays */
+    TEST_F(FdbOrchTest, FlushKeepsControlPlaneMac)
+    {
+        _hook_sai_fdb_api();
+        g_created_fdb_attrs.clear();
+        auto mac_addr = learnOnEth0(m_portsOrch.get(), m_fdborch.get());
+        auto entry = pinLearntMacOnEth0(m_portsOrch.get(), m_fdborch.get(), mac_addr);
+
+        flushEth0(m_portsOrch.get(), m_fdborch.get(), SAI_NULL_OBJECT_ID);
+
+        expectControlPlaneEntry(m_portsOrch.get(), m_fdborch.get(), entry);
+        /* Programmed again: a pin update must set it, not create it */
+        EXPECT_FALSE(m_fdborch->m_entries[entry].is_flush_pending);
+        _unhook_sai_fdb_api();
+    }
+
+    /* A C+D MAC aged back to C is static in the SAI: a later flush of dynamic MACs leaves it */
+    TEST_F(FdbOrchTest, AgedControlPlaneMacSurvivesFlush)
+    {
+        _hook_sai_fdb_api();
+        g_created_fdb_attrs.clear();
+        auto mac_addr = learnOnEth0(m_portsOrch.get(), m_fdborch.get());
+        auto entry = pinLearntMacOnEth0(m_portsOrch.get(), m_fdborch.get(), mac_addr);
+        triggerUpdate(m_fdborch.get(), SAI_FDB_EVENT_AGED, mac_addr, m_portsOrch->m_portList[ETH0].m_bridge_port_id,
+                      entry.bv_id);
+
+        flushEth0(m_portsOrch.get(), m_fdborch.get(), SAI_NULL_OBJECT_ID);
+
+        expectControlPlaneEntry(m_portsOrch.get(), m_fdborch.get(), entry);
+        _unhook_sai_fdb_api();
+    }
+
+    /* Ethernet0 left the VLAN: its C+D MAC goes, and the control plane's comes back when it rejoins */
+    TEST_F(FdbOrchTest, FlushOnVlanLeaveSavesControlPlaneMac)
+    {
+        _hook_sai_fdb_api();
+        g_created_fdb_attrs.clear();
+        auto mac_addr = learnOnEth0(m_portsOrch.get(), m_fdborch.get());
+        auto entry = pinLearntMacOnEth0(m_portsOrch.get(), m_fdborch.get(), mac_addr);
+
+        m_portsOrch->m_portList[VLAN40].m_members.erase(ETH0);
+        flushEth0(m_portsOrch.get(), m_fdborch.get(), entry.bv_id);
+
+        EXPECT_EQ(m_fdborch->m_entries.count(entry), 0u);
+        EXPECT_TRUE(g_created_fdb_attrs.empty());
+        ASSERT_EQ(m_fdborch->saved_fdb_entries[ETH0].size(), 1u);
+
+        m_portsOrch->m_portList[VLAN40].m_members.insert(ETH0);
+        VlanMemberUpdate rejoin{m_portsOrch->m_portList[VLAN40], m_portsOrch->m_portList[ETH0], true};
+        m_fdborch->updateVlanMember(rejoin);
+
+        expectControlPlaneEntry(m_portsOrch.get(), m_fdborch.get(), entry);
+        EXPECT_TRUE(m_fdborch->saved_fdb_entries[ETH0].empty());
+        _unhook_sai_fdb_api();
     }
 }

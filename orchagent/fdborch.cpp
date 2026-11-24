@@ -326,6 +326,109 @@ void FdbOrch::clearFdbEntry(const FdbEntry& entry, const FdbData& fdbData)
 }
 
 /*
+ * EVPN-MH: a MAC both learnt in hardware and owned by the control plane, C+D. It
+ * is a local learn that the Ethernet Segment peer also syncs, or that zebra pins
+ * on the segment's port for a pure-L3 host: the D half is "dynamic_control_learn"
+ * with a learnt origin.
+ */
+bool FdbOrch::isControlLearnEntry(const FdbData &data) const
+{
+    return data.origin == FDB_ORIGIN_LEARN && data.dest_type == FdbDest::IFNAME &&
+           data.type == "dynamic_control_learn";
+}
+
+/*
+ * The hardware lost the learnt half of a C+D MAC, by aging or a flush. The control
+ * plane still owns it: keep the entry as the control plane's alone, C, and put it
+ * back in the hardware as a static entry on its bridge port, as addFdbEntry()
+ * programs the control plane's MAC. Returns false, doing nothing, for any other
+ * entry or one whose bridge port is gone. A port that left the VLAN gets the MAC
+ * back when it rejoins: it is saved and false returned, for the caller to clear the
+ * entry.
+ */
+bool FdbOrch::restoreControlPlaneEntry(const FdbEntry &entry, const char *event)
+{
+    auto it = m_entries.find(entry);
+    Port port;
+    Port vlan;
+    if (it == m_entries.end() || !isControlLearnEntry(it->second) ||
+        !m_portsOrch->getPortByBridgePortId(it->second.bridge_port_id, port))
+    {
+        return false;
+    }
+    if (!m_portsOrch->getPort(entry.bv_id, vlan))
+    {
+        SWSS_LOG_NOTICE("FdbOrch notification: Failed to locate vlan port from bv_id 0x%" PRIx64, entry.bv_id);
+        return false;
+    }
+
+    if (vlan.m_members.find(port.m_alias) == vlan.m_members.end())
+    {
+        SWSS_LOG_NOTICE("update: EVPN_MH_UC: %s (C+D) -> C, FDB %s in %s saved until %s rejoins it", event,
+                        entry.mac.to_string().c_str(), vlan.m_alias.c_str(), port.m_alias.c_str());
+        FdbData saved = it->second;
+        saved.bridge_port_id = SAI_NULL_OBJECT_ID;
+        saved.type = "dynamic";
+        saved.origin = FDB_ORIGIN_VXLAN_ADVERTIZED;
+        saved.is_flush_pending = false;
+        saved_fdb_entries[port.m_alias].push_back({entry.mac, vlan.m_vlan_info.vlan_id, saved});
+        return false;
+    }
+
+    SWSS_LOG_NOTICE("update: EVPN_MH_UC: %s (C+D) -> C, FDB %s in %s on %s", event,
+                    entry.mac.to_string().c_str(), vlan.m_alias.c_str(), port.m_alias.c_str());
+
+    FdbData &data = it->second;
+    data.type = "dynamic";
+    data.origin = FDB_ORIGIN_VXLAN_ADVERTIZED;
+    data.sai_fdb_type = SAI_FDB_ENTRY_TYPE_STATIC;
+    data.allow_mac_move = true;
+    data.is_flush_pending = false;
+
+    // ref: https://github.com/Azure/sonic-swss/blob/master/doc/swss-schema.md#fdb_table
+    string key = "Vlan" + to_string(vlan.m_vlan_info.vlan_id) + ":" + entry.mac.to_string();
+    m_fdbStateTable.del(key);
+
+    sai_fdb_entry_t fdb_entry;
+    fdb_entry.switch_id = gSwitchId;
+    memcpy(fdb_entry.mac_address, entry.mac.getMac(), sizeof(sai_mac_t));
+    fdb_entry.bv_id = entry.bv_id;
+
+    sai_attribute_t attr;
+    vector<sai_attribute_t> attrs;
+
+    attr.id = SAI_FDB_ENTRY_ATTR_TYPE;
+    attr.value.s32 = SAI_FDB_ENTRY_TYPE_STATIC;
+    attrs.push_back(attr);
+    attr.id = SAI_FDB_ENTRY_ATTR_ALLOW_MAC_MOVE;
+    attr.value.booldata = true;
+    attrs.push_back(attr);
+    attr.id = SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID;
+    attr.value.oid = data.bridge_port_id;
+    attrs.push_back(attr);
+    addPacketActionAttr(data, attrs);
+
+    auto status = sai_fdb_api->create_fdb_entry(&fdb_entry, (uint32_t)attrs.size(), attrs.data());
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_ERROR("Failed to create FDB %s on %s, rv:%d",
+                       entry.mac.to_string().c_str(), port.m_alias.c_str(), status);
+        handleSaiCreateStatus(SAI_API_FDB, status);
+    }
+    return true;
+}
+
+/* A flushed entry goes, unless the control plane owns it too: then it stays as the
+   control plane's (restoreControlPlaneEntry()). */
+void FdbOrch::clearFlushedEntry(const FdbEntry &entry, const FdbData &fdbData)
+{
+    if (!restoreControlPlaneEntry(entry, "flush"))
+    {
+        clearFdbEntry(entry, fdbData);
+    }
+}
+
+/*
 Handles the SAI_FDB_EVENT_FLUSHED notification recieved from syncd
 */
 void FdbOrch::handleSyncdFlushNotif(const sai_object_id_t& bv_id,
@@ -344,7 +447,7 @@ void FdbOrch::handleSyncdFlushNotif(const sai_object_id_t& bv_id,
             if (curr->second.sai_fdb_type == sai_fdb_type &&
                 (curr->first.mac == mac || mac == flush_mac) && curr->second.is_flush_pending)
             {
-                clearFdbEntry(curr->first, curr->second);
+                clearFlushedEntry(curr->first, curr->second);
             }
         }
     }
@@ -359,7 +462,7 @@ void FdbOrch::handleSyncdFlushNotif(const sai_object_id_t& bv_id,
                 if (curr->second.sai_fdb_type == sai_fdb_type &&
                     (curr->first.mac == mac || mac == flush_mac) && curr->second.is_flush_pending)
                 {
-                    clearFdbEntry(curr->first, curr->second);
+                    clearFlushedEntry(curr->first, curr->second);
                 }
             }
         }
@@ -375,7 +478,7 @@ void FdbOrch::handleSyncdFlushNotif(const sai_object_id_t& bv_id,
                 if (curr->second.sai_fdb_type == sai_fdb_type &&
                     (curr->first.mac == mac || mac == flush_mac) && curr->second.is_flush_pending)
                 {
-                    clearFdbEntry(curr->first, curr->second);
+                    clearFlushedEntry(curr->first, curr->second);
                 }
             }
         }
@@ -392,7 +495,7 @@ void FdbOrch::handleSyncdFlushNotif(const sai_object_id_t& bv_id,
                     (curr->first.mac == mac || mac == flush_mac) && curr->second.is_flush_pending)
                 {
                     SWSS_LOG_DEBUG("Try to handle flush for FDB entry %s", mac.to_string().c_str());
-                    clearFdbEntry(curr->first, curr->second);
+                    clearFlushedEntry(curr->first, curr->second);
                 }
                 else if (curr->first.mac == mac)
                 {
@@ -819,56 +922,15 @@ void FdbOrch::update(sai_fdb_event_t        type,
             return;
         }
 
-        if (existing_entry->second.origin == FDB_ORIGIN_LEARN && existing_entry->second.dest_type == FdbDest::IFNAME) {
-            if (existing_entry->second.type == "dynamic_control_learn") {
-                if (!stored_port_found)
-                {
-                    SWSS_LOG_NOTICE("FdbOrch AGE notification: not adding back mac %s, its bridge port 0x%" PRIx64 " is gone",
-                                    update.entry.mac.to_string().c_str(), existing_entry->second.bridge_port_id);
-                    return;
-                }
-                SWSS_LOG_NOTICE("update: EVPN_MH_UC: ageout (C+D) -> C, type %s FDB %s in %s on %s",
-                        existing_entry->second.type.c_str(), update.entry.mac.to_string().c_str(),
-                        vlan.m_alias.c_str(), update.port.m_alias.c_str());
-                m_entries[update.entry].type = "dynamic";
-                m_entries[update.entry].origin = FDB_ORIGIN_VXLAN_ADVERTIZED;
-
-                Port vlan;
-                if (!m_portsOrch->getPort(update.entry.bv_id, vlan))
-                {
-                    SWSS_LOG_NOTICE("FdbOrch notification: Failed to locate \
-                                    vlan port from bv_id 0x%" PRIx64, update.entry.bv_id);
-                    return;
-                }
-
-                // ref: https://github.com/Azure/sonic-swss/blob/master/doc/swss-schema.md#fdb_table
-                string key = "Vlan" + to_string(vlan.m_vlan_info.vlan_id) + ":" + update.entry.mac.to_string();
-                m_fdbStateTable.del(key);
-
-                sai_attribute_t attr;
-                vector<sai_attribute_t> attrs;
-
-                attr.id = SAI_FDB_ENTRY_ATTR_TYPE;
-                attr.value.s32 = SAI_FDB_ENTRY_TYPE_STATIC;
-                attrs.push_back(attr);
-                attr.id = SAI_FDB_ENTRY_ATTR_ALLOW_MAC_MOVE;
-                attr.value.booldata = true;
-                attrs.push_back(attr);
-                m_entries[update.entry].allow_mac_move = true;
-                attr.id = SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID;
-                attr.value.oid = existing_entry->second.bridge_port_id;
-                attrs.push_back(attr);
-                addPacketActionAttr(existing_entry->second, attrs);
-                auto status = sai_fdb_api->create_fdb_entry(entry, (uint32_t)attrs.size(), attrs.data());
-                if (status != SAI_STATUS_SUCCESS)
-                {
-                    SWSS_LOG_ERROR("Failed to create FDB %s on %s, rv:%d",
-                        existing_entry->first.mac.to_string().c_str(), update.port.m_alias.c_str(), status);
-                    if (handleSaiCreateStatus(SAI_API_FDB, status) != task_success)
-                    {
-                        return;
-                    }
-                }
+        if (isControlLearnEntry(existing_entry->second)) {
+            if (!stored_port_found)
+            {
+                SWSS_LOG_NOTICE("FdbOrch AGE notification: not adding back mac %s, its bridge port 0x%" PRIx64 " is gone",
+                                update.entry.mac.to_string().c_str(), existing_entry->second.bridge_port_id);
+                return;
+            }
+            if (restoreControlPlaneEntry(update.entry, "ageout"))
+            {
                 return;
             }
         }

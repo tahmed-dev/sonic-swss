@@ -195,6 +195,9 @@ private:
     void notifyTunnelOrch(Port& port);
 
     void clearFdbEntry(const FdbEntry&, const FdbData&);
+    bool isControlLearnEntry(const FdbData &data) const;
+    bool restoreControlPlaneEntry(const FdbEntry &entry, const char *event);
+    void clearFlushedEntry(const FdbEntry &entry, const FdbData &fdbData);
     void handleSyncdFlushNotif(const sai_object_id_t&, const sai_object_id_t&, const MacAddress&,
                                const sai_fdb_entry_type_t&);
 
