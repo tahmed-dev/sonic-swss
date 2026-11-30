@@ -2586,16 +2586,6 @@ bool VxlanVrfMapOrch::addOperation(const Request& request)
     }
 
     auto tunnel_obj = tunnel_orch->getVxlanTunnel(tunnel_name);
-    if (tunnel_obj->del_tnl_hw_pending)
-    {
-        /*
-         * A deletion deferred while the tunnel is still referenced has not
-         * started: this map takes the tunnel over. Otherwise wait for the
-         * deletion to complete before the tunnel is created again.
-         */
-        if (!tunnel_obj->isActive() || !tunnel_obj->isTunnelReferenced()) return false;
-        tunnel_obj->del_tnl_hw_pending = false;
-    }
     sai_object_id_t vrf_id;
 
     string vrf_name = request.getAttrString("vrf");
